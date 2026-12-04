@@ -21,7 +21,7 @@
 
 ## クイックスタート
 
-tmux を動かすマシンに、tmux・git・Python 3.10 以上（または [uv](https://github.com/astral-sh/uv)）と、[Tailscale](https://tailscale.com/download)（インストールして接続済み）が必要です。Tailscale の[管理画面](https://login.tailscale.com/admin/dns)で MagicDNS と HTTPS 証明書を有効にしておいてください（無効なら setup が知らせます）。
+web-tmux 本体を動かすマシンに、tmux・git・Python 3.11 以上（または [uv](https://github.com/astral-sh/uv)）と、[Tailscale](https://tailscale.com/download)（インストールして接続済み）が必要です。Tailscale の[管理画面](https://login.tailscale.com/admin/dns)で MagicDNS と HTTPS 証明書を有効にしておいてください（無効なら setup が知らせます）。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/solab-tut/web-tmux/main/install.sh | bash
@@ -54,10 +54,12 @@ git clone https://github.com/solab-tut/web-tmux.git && cd web-tmux && ./setup.sh
 | システム | コマンド |
 |----------|----------|
 | macOS | `brew install tmux git python` と [Tailscale アプリ](https://tailscale.com/download/mac) |
-| Ubuntu 22.04 以降 | `sudo apt install tmux git python3 python3-venv` と [Linux 版 Tailscale](https://tailscale.com/download/linux) |
-| Ubuntu 20.04 | 標準の Python が 3.8 のため、[uv](https://docs.astral.sh/uv/getting-started/installation/) を入れるか、`deadsnakes` PPA から Python 3.10（`python3.10 python3.10-venv`）を入れてください |
+| Ubuntu 24.04 以降 | `sudo apt install tmux git python3 python3-venv` と [Linux 版 Tailscale](https://tailscale.com/download/linux) |
+| Ubuntu 22.04 / 20.04 | `sudo apt install git tmux`、[Linux 版 Tailscale](https://tailscale.com/download/linux)、および [uv](https://docs.astral.sh/uv/getting-started/installation/) または venv が使える Python 3.11 以上 |
 
 **更新：** 同じ `curl … | bash` をもう一度実行し（自分で clone した場合は `git pull && ./setup.sh`）、`./server.sh restart` で再起動します。`.web-tmux.env` はそのまま残ります。
+
+既存の `.venv` が Python 3.10 の場合は、セットアップ時に対応する Python で作り直します。uv があれば、必要に応じて Python を取得します。uv を使わない場合は、更新前に venv が使える Python 3.11 以上を導入してください。
 
 ## なぜ Tailscale なのか
 
@@ -248,7 +250,7 @@ WEB_TMUX_SSH_HOSTS=lan-box,mac-mini:/opt/homebrew/bin/tmux
 
 ### Python 環境
 
-[uv](https://github.com/astral-sh/uv) があれば、`setup.sh` は `uv.lock` から `uv sync --frozen` で同期します。なければ既存の Python 3.10+ と `venv` + `pip`、`requirements.txt` を使います。uv 自体をダウンロードすることはありません。ブラウザ端末のアセットは `static/vendor/` に同梱しているため、実行時に CDN 接続は不要です。
+[uv](https://github.com/astral-sh/uv) があれば、`setup.sh` は `uv.lock` から `uv sync --frozen` で同期します。なければ既存の Python 3.11 以上と `venv` + `pip`、`requirements.txt` を使います。uv 自体をダウンロードすることはありません。ブラウザ端末のアセットは `static/vendor/` に同梱しているため、実行時に CDN 接続は不要です。
 
 ### `.web-tmux.env`
 
@@ -342,7 +344,7 @@ tailscale serve --https=8765 off
 - `xterm@5.3.0`
 - `xterm-addon-fit@0.8.0`
 - `xterm-addon-unicode11@0.4.0`
-- `markdown-it@14.1.0`（同梱の依存パッケージのライセンスは、BSD-2-Clause の
+- `markdown-it@14.3.3`（同梱の依存パッケージのライセンスは、BSD-2-Clause の
   `entities` を含め、同じ場所の `THIRD_PARTY_LICENSES` にあります）
 
 これらのアセットは MIT ライセンスで配布されています。ライセンスファイルは

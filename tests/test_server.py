@@ -200,19 +200,18 @@ class AuthSessionEndpointTest(unittest.TestCase):
             with patch.object(server, 'STATIC_DIR', static):
                 self.assertIsNone(server._static_file('/link.txt'))
 
-    def test_a_request_that_is_not_get_is_logged_on_one_line(self):
-        with self.assertLogs('websockets.server', 'WARNING') as logs:
-            with socket.create_connection(('127.0.0.1', self.port), timeout=5) as sock:
-                sock.sendall(b'HEAD / HTTP/1.1\r\nHost: host.example.ts.net:8766\r\n\r\n')
-                self.assertEqual(sock.recv(1024), b'')
-            # The server logs why once the client has gone too.
-            deadline = time.monotonic() + 5
-            while not logs.records and time.monotonic() < deadline:
-                time.sleep(.01)
-        self.assertEqual(len(logs.records), 1)
-        self.assertIn('only GET', logs.output[0])
-        self.assertIn('HEAD', logs.output[0])
-        self.assertIsNone(logs.records[0].exc_info)
+    def test_a_request_that_is_not_get_cannot_get_a_session_cookie(self):
+        for method in ('HEAD', 'POST'):
+            with self.subTest(method=method), self.assertLogs(server.log, 'WARNING') as logs:
+                resp, body = self._request(method=method)
+                self.assertEqual(resp.status, 405)
+                self.assertEqual(resp.getheader('Allow'), 'GET')
+                self.assertIsNone(resp.getheader('Set-Cookie'))
+                self.assertEqual(body, b'')
+                self.assertEqual(len(logs.records), 1)
+                self.assertIn('only GET', logs.output[0])
+                self.assertIn(method, logs.output[0])
+                self.assertIsNone(logs.records[0].exc_info)
 
     def test_websocket_upgrades_on_its_path_only(self):
         cookie = self._cookie()
@@ -922,7 +921,7 @@ class HostMessageValidationTest(unittest.TestCase):
             HOSTS={'local': server.LOCAL_HOST, 'lan-box': REMOTE},
             tmux=_SwitchingTmux(),
             _allowed_sessions={'local': {'web'}, 'lan-box': {'dev'}},
-            _allowed_windows={0},
+            _allowed_windows={'@4'},
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -944,23 +943,75 @@ class HostMessageValidationTest(unittest.TestCase):
                 with self.assertRaises(server.PolicyViolation):
                     self.valid(type='new_session', host=host)
 
-    def test_window_from_another_hosts_view_is_not_a_violation(self):
-        self.valid(type='kill_window', window=7, host='lan-box')
-        with self.assertRaises(server.PolicyViolation):
-            self.valid(type='kill_window', window=7)
-        with self.assertRaises(server.PolicyViolation):
-            self.valid(type='kill_window', window=7, host='local')
+    def test_window_id_requires_the_view_and_accepts_a_stale_id(self):
+        self.valid(type='kill_window', window='@7', host='lan-box', gen=0)
+        for fields in ({'window': '@4'}, {'window': '@4', 'host': 'local'},
+                       {'window': '@x', 'host': 'local', 'gen': 0}):
+            with self.subTest(fields=fields), self.assertRaises(server.PolicyViolation):
+                self.valid(type='kill_window', **fields)
 
-    def test_window_handler_ignores_a_stale_host(self):
-        runs = []
-
-        async def run(*args, host=None):
-            runs.append(args)
-            return 0
+    def test_window_handler_ignores_stale_views_and_cached_client_indices(self):
+        server.tmux.session = 'another-session'
+        run = AsyncMock(return_value=0)
         with patch.object(server, '_run_tmux', run):
-            asyncio.run(server._handle_msg(_Client(), {'type': 'kill_window', 'window': 0,
-                                                        'host': 'lan-box'}))
-        self.assertEqual(runs, [])
+            for host, window, gen in (('lan-box', '@4', 0), ('local', '@4', 1),
+                                      ('local', '@7', 0), ('local', 0, 0)):
+                msg = self.valid(type='kill_window', host=host, window=window, gen=gen)
+                asyncio.run(server._handle_msg(_Client(), msg))
+        run.assert_not_awaited()
+
+    def test_window_mutations_target_the_window_id(self):
+        server.tmux.session = 'another-session'
+        run = AsyncMock(return_value=0)
+        with patch.multiple(server, _run_tmux=run, _send_current_view=AsyncMock()):
+            for action, command, extra, args in (
+                ('rename_window', 'rename-window', {'name': 'new'}, ('new',)),
+                ('kill_window', 'kill-window', {}, ()),
+            ):
+                msg = self.valid(type=action, host='local', window='@4', gen=0, **extra)
+                asyncio.run(server._handle_msg(_Client(), msg))
+                run.assert_awaited_with(command, '-t', '@4', *args)
+
+    def test_window_selection_keeps_its_window_id_and_generation(self):
+        client = _Client()
+        command = AsyncMock(side_effect=['', '1|2|%9', ''])
+        msg = self.valid(type='select_window', host='local', window='@4', gen=0)
+        with patch.object(server.tmux, 'send_command', command), patch.multiple(
+            server, _resize_master=None, _send_current_view=AsyncMock(),
+        ):
+            asyncio.run(server._handle_msg(client, msg))
+        self.assertEqual([call.args[0] for call in command.await_args_list], [
+            'select-window -t @4',
+            'display-message -p -t @4 "#{window_zoomed_flag}|#{window_panes}|#{pane_id}"',
+            'resize-pane -Z -t %9',
+        ])
+        self.assertTrue(all(call.kwargs == {'target_gen': 0} for call in command.await_args_list))
+
+    def test_failed_session_rename_keeps_the_current_session(self):
+        client = _Client()
+        run = AsyncMock(return_value=1)
+        state, view = AsyncMock(), AsyncMock()
+        msg = self.valid(type='rename_session', host='local', session='web', name='taken')
+        with patch.multiple(server, _run_tmux=run, _send_state=state, _send_current_view=view):
+            asyncio.run(server._handle_msg(client, msg))
+        run.assert_awaited_once_with('rename-session', '-t', '=web', 'taken', host=server.LOCAL_HOST)
+        self.assertEqual(server.tmux.session, 'web')
+        state.assert_awaited_once_with(client)
+        view.assert_not_awaited()
+        self.assertEqual(client.sent, [{'type': 'host_error', 'host': 'local', 'code': 'rename_failed'}])
+
+    def test_successful_session_rename_updates_the_current_view(self):
+        client = _Client()
+        view = AsyncMock()
+        command = AsyncMock(return_value='new_name')
+        msg = self.valid(type='rename_session', session='web', name='new.name')
+        with patch.object(server.tmux, 'send_command', command), patch.multiple(
+            server, _run_tmux=AsyncMock(return_value=0), _send_current_view=view,
+        ):
+            asyncio.run(server._handle_msg(client, msg))
+        self.assertEqual(server.tmux.session, 'new_name')
+        command.assert_awaited_once_with('display-message -p "#{session_name}"', target_gen=0)
+        view.assert_awaited_once_with(client)
 
 
 class SignInTest(unittest.TestCase):
@@ -1147,7 +1198,7 @@ class SnapshotDeliveryTest(unittest.TestCase):
 
 class FileViewerTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.dir = os.path.join(self.tmp, "a dir with 'quote'")
         os.makedirs(os.path.join(self.dir, 'sub'))
@@ -1210,7 +1261,7 @@ class FileViewerTest(unittest.TestCase):
                          [('display-message', '-p', '-t', '%3', '#{pane_current_path}')])
 
     def test_falls_back_to_home_without_a_usable_cwd(self):
-        home = os.path.expanduser('~')
+        home = os.path.realpath(os.path.expanduser('~'))
         self.assertEqual(self.ask(type='list_dir')['path'], home)
         self.assertEqual(self.ask(type='list_dir', pane='%9')['path'], home)   # not in this window
         self.cwd = 'relative'
@@ -1246,6 +1297,10 @@ class FileViewerTest(unittest.TestCase):
         reply = self.ask(type='read_file', path=path)
         self.assertEqual(reply['type'], 'file_content')
         self.assertEqual(base64.b64decode(reply['data']), b'from symlink target')
+        reply = self.ask(type='list_dir', path=os.path.dirname(path))
+        self.assertEqual(reply['type'], 'dir_listing')
+        self.assertEqual(reply['path'], target)
+        self.assertEqual({entry['name'] for entry in reply['entries']}, {'child', 'README.md'})
 
     def test_binary_file_is_flagged_not_sent(self):
         reply = self.ask(type='read_file', path=os.path.join(self.dir, 'bin'))

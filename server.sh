@@ -151,6 +151,10 @@ do_start() {
     echo "ERROR: .venv is missing; run ./setup.sh first." >&2
     exit 1
   fi
+  if ! "$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
+    echo "ERROR: web-tmux requires Python 3.11 or later; run ./setup.sh to update .venv." >&2
+    exit 1
+  fi
   if [ -z "${WEB_TMUX_ALLOWED_ORIGINS:-}" ]; then
     echo "ERROR: no WEB_TMUX_ALLOWED_ORIGINS in $CONFIG_FILE; run ./setup.sh to write it from your Tailscale settings." >&2
     exit 1

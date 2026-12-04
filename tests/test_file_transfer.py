@@ -135,6 +135,27 @@ class UploadScriptTest(_Base):
         with open(self.path('a (2).txt'), 'rb') as fh:
             self.assertEqual(fh.read(), b'two')
 
+    def test_long_names_are_shortened_only_when_the_original_is_taken(self):
+        for name in ('a' * 251 + '.txt', '文' * 83 + 'ab.txt', '名.' + '語' * 83 + 'ab'):
+            with self.subTest(name=name):
+                self.assertEqual(len(name.encode()), server.MAX_FILE_NAME_BYTES)
+                self.assertEqual(self.upload(name, b'original'), (0, f'R\n{name}\n'))
+                rc, output = self.upload(name, b'new')
+                self.assertEqual(rc, 0)
+                saved = output.splitlines()[-1]
+                self.assertIn(' (1).', saved)
+                self.assertLessEqual(len(saved.encode()), server.MAX_FILE_NAME_BYTES)
+                self.assertNotIn('\ufffd', saved)
+                if name.endswith('.txt'):
+                    self.assertTrue(saved.endswith('.txt'))
+                rc, output = self.upload(name, b'newer')
+                self.assertEqual(rc, 0)
+                self.assertEqual(output.splitlines()[-1], saved.replace(' (1).', ' (2).'))
+                with open(self.path(name), 'rb') as fh:
+                    self.assertEqual(fh.read(), b'original')
+                with open(self.path(saved), 'rb') as fh:
+                    self.assertEqual(fh.read(), b'new')
+
     def test_a_dangling_symlink_counts_as_taken(self):
         os.symlink('nowhere', self.path('x'))
         self.assertEqual(self.upload('x', b'data'), (0, 'R\nx (1)\n'))

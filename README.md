@@ -21,7 +21,7 @@
 
 ## Quick start
 
-You need tmux, git, Python 3.10 or later (or [uv](https://github.com/astral-sh/uv)), and [Tailscale](https://tailscale.com/download) installed and connected on the machine that runs tmux. In the Tailscale [admin console](https://login.tailscale.com/admin/dns), MagicDNS and HTTPS certificates must be on (setup tells you if they are not).
+You need tmux, git, Python 3.11 or later (or [uv](https://github.com/astral-sh/uv)), and [Tailscale](https://tailscale.com/download) installed and connected on the machine that runs web-tmux. In the Tailscale [admin console](https://login.tailscale.com/admin/dns), MagicDNS and HTTPS certificates must be on (setup tells you if they are not).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/solab-tut/web-tmux/main/install.sh | bash
@@ -54,10 +54,12 @@ git clone https://github.com/solab-tut/web-tmux.git && cd web-tmux && ./setup.sh
 | System | Command |
 |--------|---------|
 | macOS | `brew install tmux git python`, and the [Tailscale app](https://tailscale.com/download/mac) |
-| Ubuntu 22.04 or later | `sudo apt install tmux git python3 python3-venv`, and [Tailscale for Linux](https://tailscale.com/download/linux) |
-| Ubuntu 20.04 | Python is 3.8 there: install [uv](https://docs.astral.sh/uv/getting-started/installation/), or Python 3.10 from the `deadsnakes` PPA (`python3.10 python3.10-venv`) |
+| Ubuntu 24.04 or later | `sudo apt install tmux git python3 python3-venv`, and [Tailscale for Linux](https://tailscale.com/download/linux) |
+| Ubuntu 22.04 or 20.04 | `sudo apt install tmux git`, [Tailscale for Linux](https://tailscale.com/download/linux), and [uv](https://docs.astral.sh/uv/getting-started/installation/) or a separate Python 3.11+ installation with venv support |
 
 **Updating:** run the same `curl … | bash` again (in a clone of your own, `git pull && ./setup.sh`), then `./server.sh restart`. Your `.web-tmux.env` is kept.
+
+If your checkout's `.venv` still uses Python 3.10, setup recreates it with a compatible interpreter. uv can download one if needed. Without uv, install Python 3.11 or later with venv support before updating.
 
 ## Why Tailscale
 
@@ -298,7 +300,7 @@ minutes), with sockets and a per-host ssh log in
 
 ### Python environment
 
-If [uv](https://github.com/astral-sh/uv) is installed, `setup.sh` runs `uv sync --frozen` from `uv.lock`. Otherwise it uses an existing Python 3.10+ with `venv` + `pip` and `requirements.txt`. It never downloads uv itself. The browser terminal assets are vendored under `static/vendor/`, so the app needs no CDN at runtime.
+If [uv](https://github.com/astral-sh/uv) is installed, `setup.sh` runs `uv sync --frozen` from `uv.lock`. Otherwise it uses an existing Python 3.11+ with `venv` + `pip` and `requirements.txt`. It never downloads uv itself. The browser terminal assets are vendored under `static/vendor/`, so the app needs no CDN at runtime.
 
 ### `.web-tmux.env`
 
@@ -392,7 +394,7 @@ A browser tab still running the old page cannot reach the terminal; reload it on
 - `xterm@5.3.0`
 - `xterm-addon-fit@0.8.0`
 - `xterm-addon-unicode11@0.4.0`
-- `markdown-it@14.1.0` (its bundled dependencies' licenses, including
+- `markdown-it@14.3.3` (its bundled dependencies' licenses, including
   `entities` under BSD-2-Clause, are in `THIRD_PARTY_LICENSES` next to it)
 
 These assets are distributed under the MIT license. Their license files are

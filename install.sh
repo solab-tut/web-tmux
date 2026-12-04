@@ -16,27 +16,31 @@ set -euo pipefail
 # short runs nothing at all.
 
 REPO_DEFAULT="https://github.com/solab-tut/web-tmux.git"
-MIN_PYTHON_MINOR=10
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'web-tmux install: %s\n' "$*" >&2; exit 1; }
 
 have_python() {
-  local candidate minor
-  for candidate in python3.13 python3.12 python3.11 python3.10 python3; do
-    command -v "$candidate" >/dev/null 2>&1 || continue
-    minor="$("$candidate" -c 'import sys; print(sys.version_info.minor if sys.version_info.major == 3 else 0)' 2>/dev/null || echo 0)"
-    [ "$minor" -ge "$MIN_PYTHON_MINOR" ] && return 0
+  local candidate
+  for candidate in python3 python3.15 python3.14 python3.13 python3.12 python3.11; do
+    "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1 && return 0
   done
   return 1
+}
+
+have_uv() {
+  command -v uv >/dev/null 2>&1 ||
+    [ -x "$HOME/.local/bin/uv" ] ||
+    [ -x "${XDG_BIN_HOME:-}/uv" ] ||
+    [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/uv" ]
 }
 
 check_prerequisites() {
   local missing=()
   command -v git >/dev/null 2>&1 || missing+=(git)
   command -v tmux >/dev/null 2>&1 || missing+=(tmux)
-  if ! command -v uv >/dev/null 2>&1 && ! have_python; then
-    missing+=("python3 (3.10 or later)")
+  if ! have_uv && ! have_python; then
+    missing+=("Python 3.11 or later (or uv)")
   fi
   if [ "${#missing[@]}" -gt 0 ]; then
     say "web-tmux needs: ${missing[*]}"
@@ -44,10 +48,11 @@ check_prerequisites() {
       Darwin) say "  brew install git tmux python" ;;
       Linux)
         if command -v apt-get >/dev/null 2>&1; then
-          say "  sudo apt install git tmux python3 python3-venv"
+          say "  sudo apt install git tmux"
         elif command -v dnf >/dev/null 2>&1; then
-          say "  sudo dnf install git tmux python3"
+          say "  sudo dnf install git tmux"
         fi
+        say "  Install Python 3.11+ with venv support or see https://docs.astral.sh/uv/getting-started/installation/"
         ;;
     esac
     fail "install those, then run this again."

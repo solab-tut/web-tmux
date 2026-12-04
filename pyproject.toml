@@ -4,8 +4,8 @@ version = "1.10.0"
 description = "Your tmux sessions in any browser, desk or phone, over Tailscale, with coding-agent status at a glance"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-    "websockets==16.1.1",
+    "websockets==17.4",
 ]
 

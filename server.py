@@ -48,15 +48,13 @@ logging.getLogger('websockets.server').setLevel(logging.WARNING)
 
 
 class _OneLineHandshakeFailure(logging.Filter):
-    """A request websockets can't parse — anything but GET, `curl -I` say —
-    is dropped unanswered, and logged with a full traceback. One line is
-    enough to say why."""
+    """Keep malformed HTTP or WebSocket handshakes on one log line."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.getMessage() == 'opening handshake failed' and record.exc_info:
             exc = record.exc_info[1]
             cause = exc.__cause__ if exc is not None and exc.__cause__ is not None else exc
-            record.msg, record.args = 'request not understood (only GET is served): %s', (cause,)
+            record.msg, record.args = 'request not understood: %s', (cause,)
             record.exc_info = record.exc_text = None
             record.levelno, record.levelname = logging.WARNING, 'WARNING'   # the client's fault
         return True
@@ -90,7 +88,7 @@ tmux = None  # TmuxControl
 _active_connections: set[ServerConnection] = set()
 _clients: set = set()   # ClientConnection, subscribed to tmux output or not
 _allowed_sessions: dict[str, set[str]] = {}   # per host
-_allowed_windows: set[int] = set()            # the active host's only
+_allowed_windows: set[str] = set()            # the active view's window IDs
 _allowed_panes: set[str] = set()
 _layout_lock = asyncio.Lock()   # save/restore/delete run one at a time
 _host_lock = asyncio.Lock()     # one host switch at a time
@@ -219,7 +217,7 @@ def _http_response(
     # by default the handshake returns with up to a quarter of its write
     # limit still queued. A limit of zero makes it wait for the last byte.
     connection.transport.set_write_buffer_limits(0)
-    log.info('http GET %s %d', path[:128], status)
+    log.info('http %s %d', path[:128], status)
     return Response(status.value, status.phrase, all_headers, body)
 
 
@@ -265,10 +263,8 @@ def _pane_id(value) -> str:
     return value if value.startswith('%') and value[1:].isdigit() else ''
 
 
-def _window_index(value) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if value >= 0 else None
+def _window_id(value) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r'@[0-9]+', value) else ''
 
 
 def _session_name(value) -> str:
@@ -474,7 +470,7 @@ def _update_allowed_targets(state: dict) -> None:
     global _allowed_windows, _allowed_panes
     host = state.get('host', LOCAL)
     _allowed_sessions[host] = {item['name'] for item in state.get('sessions', [])}
-    _allowed_windows = {item['index'] for item in state.get('windows', [])}
+    _allowed_windows = {item['id'] for item in state.get('windows', [])}
     _allowed_panes = {item['id'] for item in state.get('panes', [])}
     DIRECTORY.set_sessions(host, state.get('sessions', []))
 
@@ -505,6 +501,8 @@ def _stale_view(msg: dict) -> bool:
     return 'gen' in msg and msg['gen'] != tmux.target_gen
 
 
+_WINDOW_MESSAGES = {'kill_window', 'rename_window', 'select_window'}
+
 _MESSAGE_FIELDS = {
     # `gen` is required on input: keystrokes are what must never reach the
     # wrong machine.
@@ -519,16 +517,16 @@ _MESSAGE_FIELDS = {
     'new_session': ({'type', 'name', 'host'}, set()),
     'select_session': ({'type', 'session', 'host'}, {'session'}),
     'rename_session': ({'type', 'session', 'name', 'host'}, {'session', 'name'}),
-    'rename_window': ({'type', 'window', 'name', 'host'}, {'window', 'name'}),
+    'rename_window': ({'type', 'window', 'name', 'host', 'gen'}, {'window', 'name'}),
     'kill_session': ({'type', 'session', 'host'}, {'session'}),
-    'kill_window': ({'type', 'window', 'host'}, {'window'}),
+    'kill_window': ({'type', 'window', 'host', 'gen'}, {'window'}),
     'split_window': ({'type', 'direction', 'pane', 'gen'}, {'direction'}),
     'get_snapshot': ({'type', 'pane', 'gen'}, {'pane'}),
     'get_history': ({'type', 'pane', 'lines', 'gen'}, {'pane'}),
     'get_state': ({'type'}, set()),
     'get_current_view': ({'type'}, set()),
     'select_pane': ({'type', 'pane', 'force_zoom', 'toggle_zoom', 'gen'}, {'pane'}),
-    'select_window': ({'type', 'window', 'host'}, {'window'}),
+    'select_window': ({'type', 'window', 'host', 'gen'}, {'window'}),
     'refresh_hosts': ({'type'}, set()),
     'connect_host': ({'type', 'host'}, {'host'}),
     'disconnect_host': ({'type', 'host'}, {'host'}),
@@ -621,14 +619,17 @@ def _validated_message(raw: str | bytes) -> dict:
             raise PolicyViolation('invalid sign-in answer')
         if 'cancel' in msg and not isinstance(msg['cancel'], bool):
             raise PolicyViolation('invalid sign-in answer')
-    elif msg_type in {'kill_window', 'select_window'}:
-        # A window index from another host's view is ignored by the handler,
-        # not a violation: the browser may simply not have seen the switch.
-        if _msg_host(msg) == _active_host() and _window_index(msg['window']) not in _allowed_windows:
+    elif msg_type in _WINDOW_MESSAGES:
+        _msg_host(msg)
+        window = msg['window']
+        # A cached client may still send an index. Accept the message so its
+        # connection stays up, but never use the index to target a command.
+        if _window_id(window):
+            if 'host' not in msg or 'gen' not in msg:
+                raise PolicyViolation('missing window view')
+        elif type(window) is not int or window < 0:
             raise PolicyViolation('unknown window')
-    elif msg_type == 'rename_window':
-        if ((_msg_host(msg) == _active_host() and _window_index(msg['window']) not in _allowed_windows)
-                or not isinstance(msg['name'], str) or not _window_name(msg['name'])):
+        if msg_type == 'rename_window' and not _window_name(msg['name']):
             raise PolicyViolation('invalid window rename')
     elif msg_type == 'split_window':
         if not isinstance(msg['direction'], str) or msg['direction'] not in {'h', 'v'}:
@@ -1243,13 +1244,14 @@ def _start_sign_in(client, host_name: str, then=None) -> None:
     asyncio.ensure_future(run())
 
 
-async def _run_on_host(host_name: str, *args: str) -> None:
+async def _run_on_host(host_name: str, *args: str) -> int:
     """A session command on a host the control client isn't on. The browser
     hears about the result through the `hosts` broadcast."""
     rc = await _run_tmux(*args, host=HOSTS[host_name])
     if rc != 0:
         log.warning('%s on host %s failed rc=%d', args[0], host_name, rc)
     await DIRECTORY.refresh(host_name, force=True)
+    return rc
 
 
 _PANE_MESSAGES = {'input', 'split_window', 'get_snapshot', 'get_history', 'select_pane'}
@@ -1291,6 +1293,10 @@ async def _handle_msg(websocket, msg: dict) -> None:
     if t in _PANE_MESSAGES and _stale_view(msg):
         return   # aimed at a pane of the host we just left
     if t in _PANE_MESSAGES and msg.get('pane') and not await _known_pane(_pane_id(msg['pane'])):
+        return
+    if t in _WINDOW_MESSAGES and (msg.get('host') != tmux.host.name
+                                  or msg.get('gen') != tmux.target_gen
+                                  or _window_id(msg.get('window')) not in _allowed_windows):
         return
 
     if t == 'input':
@@ -1370,23 +1376,33 @@ async def _handle_msg(websocket, msg: dict) -> None:
         next_name = _session_name(msg.get('name'))
         if not current_name or not next_name or current_name == next_name:
             return
-        host = msg.get('host', tmux.host.name)
-        if host != tmux.host.name:
-            await _run_on_host(host, 'rename-session', '-t', f'={current_name}', next_name)
+        host = tmux.host
+        host_name = msg.get('host', host.name)
+        args = ('rename-session', '-t', f'={current_name}', next_name)
+        if host_name != host.name:
+            if await _run_on_host(host_name, *args) != 0:
+                await _send_host_error(websocket, host_name, 'rename_failed')
             return
-        await _run_tmux('rename-session', '-t', current_name, next_name)
-        if tmux.session == current_name:
-            tmux.session = next_name
-            await _send_current_view(websocket)
-        else:
-            await _send_state(websocket)
+        gen = tmux.target_gen
+        rc = await _run_tmux(*args, host=host)
+        if rc == 0 and tmux.target_gen == gen and tmux.session == current_name:
+            # tmux may rewrite the requested name. Read it from the control
+            # client, which stays attached to the renamed session.
+            out = await tmux.send_command('display-message -p "#{session_name}"', target_gen=gen)
+            actual_name = _tmux_utf8(out)
+            if actual_name and tmux.target_gen == gen and tmux.session == current_name:
+                tmux.session = actual_name
+                await _send_current_view(websocket)
+                return
+        await _send_state(websocket)
+        if rc != 0:
+            await _send_host_error(websocket, host_name, 'rename_failed')
 
     elif t == 'rename_window':
-        win = _window_index(msg.get('window'))
         name = _window_name(msg.get('name'))
-        if win is None or not name or msg.get('host', tmux.host.name) != tmux.host.name:
+        if not name:
             return
-        await _run_tmux('rename-window', '-t', f'{tmux.session}:{win}', name)
+        await _run_tmux('rename-window', '-t', msg['window'], name)
         await _send_current_view(websocket, msg_type='state')
 
     elif t == 'kill_session':
@@ -1401,10 +1417,7 @@ async def _handle_msg(websocket, msg: dict) -> None:
         await _send_state(websocket)
 
     elif t == 'kill_window':
-        win = _window_index(msg.get('window'))
-        if win is None or msg.get('host', tmux.host.name) != tmux.host.name:
-            return
-        await _run_tmux('kill-window', '-t', f'{tmux.session}:{win}')
+        await _run_tmux('kill-window', '-t', msg['window'])
         await _send_current_view(websocket, msg_type='state')
 
     elif t == 'split_window':
@@ -1494,9 +1507,8 @@ async def _handle_msg(websocket, msg: dict) -> None:
 
     elif t == 'select_window':
         _resize_master = websocket
-        win = _window_index(msg.get('window'))
-        if win is None or msg.get('host', tmux.host.name) != tmux.host.name:
-            return
+        target = msg['window']
+        gen = msg['gen']
         # Suspend broadcasts to this connection while the switch is in flight.
         # Otherwise a %layout-change for the NEW window may arrive before
         # window_switched, leaving the browser confused about which window
@@ -1505,20 +1517,18 @@ async def _handle_msg(websocket, msg: dict) -> None:
         if was_subscribed:
             tmux.subscribers.remove(websocket)
         try:
-            target = f'{tmux.session}:{win}'
-            await tmux.send_command(f'select-window -t {_tmux_quote(target)}')
+            await tmux.send_command(f'select-window -t {target}', target_gen=gen)
             # When switching via WINDOW list, show multi-pane windows unzoomed.
             zoom_info = (await tmux.send_command(
-                f'display-message -p -t {_tmux_quote(target)} '
-                '"#{window_zoomed_flag}|#{window_panes}|#{pane_id}"'
+                f'display-message -p -t {target} '
+                '"#{window_zoomed_flag}|#{window_panes}|#{pane_id}"', target_gen=gen
             )).strip()
             zoom_parts = zoom_info.split('|', 2)
             zoomed = len(zoom_parts) > 0 and zoom_parts[0] == '1'
             pane_count = int(zoom_parts[1]) if len(zoom_parts) > 1 and zoom_parts[1].isdigit() else 0
             pane_id = _pane_id(zoom_parts[2] if len(zoom_parts) > 2 else '')
-            if zoomed and pane_count > 1:
-                target = f' -t {pane_id}' if pane_id else ''
-                await tmux.send_command(f'resize-pane -Z{target}')
+            if zoomed and pane_count > 1 and pane_id:
+                await tmux.send_command(f'resize-pane -Z -t {pane_id}', target_gen=gen)
             await _send_current_view(websocket)
         finally:
             if was_subscribed:
@@ -1639,14 +1649,14 @@ _FILE_ERRORS = {
     tmux_hosts.RC_TOO_LARGE: 'too_large',
 }
 
-# The directory (an empty line means $HOME) as `pwd` sees it after cd, so
-# `..` comes back resolved; then one NUL-terminated "<kind> <name>" per entry,
+# The physical directory (an empty line means $HOME), resolving symlinks
+# before `..` just as file reads do. Then one NUL-terminated "<kind> <name>" per entry,
 # kind d/f/o with an l appended for a symlink, and T if the list was cut.
 _LIST_DIR = (
     'IFS= read -r d; [ -n "$d" ] || d=$HOME; '
     '[ -e "$d" ] || exit 10; [ -d "$d" ] || exit 11; '
-    '{ cd -- "$d" && [ -r . ]; } 2>/dev/null || exit 12; '
-    'pwd; n=0; '
+    '{ cd -P -- "$d" && [ -r . ]; } 2>/dev/null || exit 12; '
+    'pwd -P || exit 12; n=0; '
     'for f in * .[!.]* ..?*; do '
     '[ -e "$f" ] || [ -L "$f" ] || continue; '
     'n=$((n + 1)); '
@@ -1879,13 +1889,14 @@ TRANSFER_ACK_EVERY = 256 * 1024
 TRANSFER_IDLE_TIMEOUT = 60.0          # no progress either way for this long ends it
 TRANSFER_FINISH_TIMEOUT = 60.0        # the host's last steps: a size check, publishing
 MAX_FILE_NAME_BYTES = 255
+MAX_UPLOAD_COLLISIONS = 999
 _TRANSFER_ID_BYTES = 4
 
 _TRANSFER_ERRORS = {
     **_FILE_ERRORS,
     16: 'incomplete',     # the upload ended short: cancelled, or the browser went away
     17: 'write_failed',   # the disk is full, say
-    18: 'name_taken',     # name (1) … name (999) all exist
+    18: 'name_taken',     # all numbered alternatives already exist
     19: 'no_hard_links',  # the folder's file system has none, or no ln -T and no Perl
 }
 
@@ -1935,13 +1946,11 @@ _UPLOAD_FILE = (
     '[ "$(($(wc -c < "$t")))" -eq "$s" ] || exit 16; '
     'printf "W\\n"; IFS= read -r commit && [ "$commit" = C ] || exit 16; '
     'chmod "$(printf %o $((0666 & ~0$(umask))))" "$t" 2>/dev/null; '
-    'export LC_ALL=C; '
     'f=$n; i=0; '
     'while :; do '
     'publish "$t" "./$f" 2>/dev/null && break; '
-    f'[ "${{#f}}" -le {MAX_FILE_NAME_BYTES} ] || exit 18; '
     '[ -e "./$f" ] || [ -L "./$f" ] || exit 17; '
-    'i=$((i + 1)); [ "$i" -le 999 ] || exit 18; f="$b ($i)$x"; '
+    f'i=$((i + 1)); [ "$i" -le {MAX_UPLOAD_COLLISIONS} ] || exit 18; f="$b ($i)$x"; '
     'done; '
     'printf "%s\\n" "$f"'
 )
@@ -1960,12 +1969,16 @@ def _file_name(value) -> str:
 
 
 def _name_parts(name: str) -> tuple[str, str]:
-    """('report', '.pdf') for 'report.pdf'. The extension is what follows the
-    last dot, and a leading dot is part of the stem: '.bashrc' has none."""
+    """Stem and extension for a numbered alternative, reserving space for its suffix."""
     dot = name.rfind('.')
-    if dot <= 0:
-        return name, ''
-    return name[:dot], name[dot:]
+    stem, ext = (name, '') if dot <= 0 else (name[:dot], name[dot:])
+    budget = MAX_FILE_NAME_BYTES - len(f' ({MAX_UPLOAD_COLLISIONS})')
+    # Keep the extension intact when it fits, and always keep at least the
+    # first character of the stem. Decode drops a partial UTF-8 character.
+    ext_bytes = ext.encode('utf-8')[:budget - len(stem[0].encode('utf-8'))]
+    ext = ext_bytes.decode('utf-8', errors='ignore')
+    stem = stem.encode('utf-8')[:budget - len(ext.encode('utf-8'))].decode('utf-8', errors='ignore')
+    return stem, ext
 
 
 def _transfer_id(value) -> bool:
@@ -2297,6 +2310,12 @@ def _process_request(connection: ServerConnection, request: Request):
         path = urlsplit(request.path).path
     except ValueError:
         path = ''
+    if request.method != 'GET':
+        log.warning('HTTP request rejected: only GET is served (got %r)', request.method[:32])
+        return _http_response(connection, HTTPStatus.METHOD_NOT_ALLOWED, path,
+                              headers=(('Allow', 'GET'),))
+    if request.protocol != 'HTTP/1.1':
+        return _http_response(connection, HTTPStatus.HTTP_VERSION_NOT_SUPPORTED, path)
     upgrade = (_single_header(request.headers, 'Upgrade') or '').lower() == 'websocket'
     if upgrade and path == WS_PATH:
         return _authorize_websocket(connection, request)
