@@ -926,6 +926,7 @@ async function connect() {
 
     _wsAttempts++;
     const socket = new WebSocket(WS_URL);
+    socket.binaryType = 'arraybuffer';   // a download's bytes (see File transfers)
     ws = socket;
     clearWsOpenTimer();
     // A socket that never leaves CONNECTING would otherwise block every
@@ -970,6 +971,7 @@ async function connect() {
           if (_handshakeFailures >= HANDSHAKE_FAILURES_BEFORE_REAUTH) _authNeeded = true;
         }
         setStatus('disconnected');
+        failTransfers('The connection dropped; the transfer stopped.');
         scheduleReconnect();
       }
     };
@@ -977,6 +979,10 @@ async function connect() {
     socket.onmessage = (ev) => {
       _lastMessageAt = Date.now();
       clearLivenessTimer();
+      if (ev.data instanceof ArrayBuffer) {
+        onTransferFrame(ev.data);
+        return;
+      }
       let msg;
       try { msg = JSON.parse(ev.data); }
       catch (e) { console.error('parse error', e); return; }
@@ -1211,6 +1217,12 @@ function handleMsg(msg) {
     case 'dir_listing':     onDirListing(msg);     break;
     case 'file_content':    onFileContent(msg);    break;
     case 'file_error':      onFileError(msg);      break;
+    case 'upload_ready':    onUploadReady(msg);    break;
+    case 'upload_ack':      onUploadAck(msg);      break;
+    case 'upload_done':     onUploadDone(msg);     break;
+    case 'download_ready':  onDownloadReady(msg);  break;
+    case 'download_done':   onDownloadDone(msg);   break;
+    case 'transfer_error':  onTransferError(msg);  break;
     case 'agent_status':    onAgentStatus(msg);    break;
   }
 }
@@ -3749,10 +3761,25 @@ function renderFileList(body) {
   entries.forEach((e) => {
     const path = joinPath(_files.dir, e.name);
     const label = e.name + (e.kind === 'd' ? '/' : '') + (e.link ? ' →' : '');
-    list.appendChild(buildFileEntry(label, e.kind, () => {
+    const entry = buildFileEntry(label, e.kind, () => {
       if (e.kind === 'd') requestFileDir(path);
       else requestFile(path);
-    }, '', IMAGE_FILE_RE.test(e.name)));
+    }, '', IMAGE_FILE_RE.test(e.name));
+    if (e.kind !== 'f') {
+      list.appendChild(entry);
+      return;
+    }
+    const row = document.createElement('div');
+    row.className = 'file-row';
+    const dl = document.createElement('button');
+    dl.type = 'button';
+    dl.className = 'file-dl';
+    dl.textContent = '↓';
+    dl.title = 'Download';
+    dl.setAttribute('aria-label', `Download ${e.name}`);
+    dl.addEventListener('click', () => startDownload(path));
+    row.append(entry, dl);
+    list.appendChild(row);
   });
   if (!entries.length) {
     const empty = document.createElement('div');
@@ -4015,6 +4042,8 @@ function renderFileView() {
   fitBtn.hidden = !(viewingFile && file.image);
   fitBtn.setAttribute('aria-pressed', _files.fit ? 'false' : 'true');
   document.getElementById('file-copy').hidden = !viewingFile;
+  document.getElementById('file-upload').hidden = viewingFile;
+  document.getElementById('file-download').hidden = !viewingFile;
   if (!viewingFile) renderFileCrumbs();
 
   showFileNote('');
@@ -4067,6 +4096,383 @@ document.addEventListener('keydown', (ev) => {
   ev.preventDefault();
   closeFileViewer();
 }, true);   // capture, so xterm doesn't swallow it first
+
+// ─── File transfers ───────────────────────────────────────────────────────────
+// Uploads to the folder on screen and downloads of a file, with the host
+// being viewed. The bytes travel as binary WebSocket frames: a 4-byte id
+// (big-endian), then up to TRANSFER_CHUNK bytes. Whoever receives says how
+// much it has, and the sender keeps no more than TRANSFER_WINDOW unanswered,
+// so pane output never waits behind a file. The server takes one upload and
+// one download at a time; the rest wait here, in order.
+//
+// A download is gathered in memory and handed to the browser as a Blob when
+// it is complete: the one way to save a file that works on iOS too.
+
+const TRANSFER_LIMIT = 2 * 1024 ** 3;     // server.TRANSFER_LIMIT
+const TRANSFER_CHUNK = 60 * 1024;         // server.TRANSFER_CHUNK
+const TRANSFER_WINDOW = 1024 * 1024;      // server.TRANSFER_WINDOW
+const TRANSFER_ACK_EVERY = 256 * 1024;
+const TRANSFER_DONE_LINGER_MS = 6000;     // a finished one stays this long
+const TRANSFER_ERRORS = {
+  ...FILE_ERRORS,
+  too_large:    'Over the 2 GiB limit.',
+  invalid_name: 'The host can’t take this name.',
+  busy:         'Another transfer is still finishing. Try again.',
+  incomplete:   'The upload ended before all of it arrived.',
+  write_failed: 'The host could not write the file (is the disk full?).',
+  name_taken:   'Too many files with this name already.',
+  changed:      'The file changed while it was being read.',
+  stalled:      'The transfer stopped making progress.',
+  cancelled:    'Cancelled.',
+};
+
+const _transfers = {
+  list: [],        // every transfer shown: queued, running, finished or failed
+  upload: null,    // the one the server is running, per direction
+  download: null,
+};
+
+function transferErrorText(code, size) {
+  if (code === 'too_large' && Number.isInteger(size)) {
+    return `Too large: ${formatFileSize(size)} (the limit is 2 GiB).`;
+  }
+  return TRANSFER_ERRORS[code] || 'The transfer failed.';
+}
+
+function queueUploads(files) {
+  if (!_files.dir) return;
+  Array.from(files).forEach((file) => {
+    const t = {
+      id: 0, kind: 'up', host: _files.host, dir: _files.dir, name: file.name,
+      size: file.size, file, state: 'queued', sent: 0, acked: 0, reading: false,
+    };
+    _transfers.list.push(t);
+    if (file.size > TRANSFER_LIMIT) failTransfer(t, transferErrorText('too_large', file.size));
+  });
+  pumpTransfers();
+}
+
+function startDownload(path) {
+  _transfers.list.push({
+    id: 0, kind: 'down', host: _files.host, path, name: baseName(path),
+    size: 0, state: 'queued', received: 0, acked: 0, parts: null,
+  });
+  pumpTransfers();
+}
+
+// Starts the next upload and the next download, if their slot is free.
+function pumpTransfers() {
+  ['up', 'down'].forEach((kind) => {
+    const slot = kind === 'up' ? 'upload' : 'download';
+    if (_transfers[slot]) return;
+    const t = _transfers.list.find((x) => x.kind === kind && x.state === 'queued');
+    if (!t) return;
+    if (t.host !== currentHost) {
+      failTransfer(t, FILE_ERRORS.host_changed);
+      return;   // failTransfer pumped again
+    }
+    t.id = nextFileId();
+    const sent = kind === 'up'
+      ? wsSendType('upload_start', { id: t.id, host: t.host, dir: t.dir, name: t.name, size: t.size })
+      : wsSendType('download_start', { id: t.id, host: t.host, path: t.path });
+    if (!sent) {
+      failTransfer(t, 'Not connected.');
+      return;
+    }
+    t.state = 'starting';
+    _transfers[slot] = t;
+  });
+  renderTransfers();
+}
+
+// The transfer in `slot` that a reply with `id` is about, or null.
+function activeTransfer(slot, id) {
+  const t = _transfers[slot];
+  return t && t.id === id ? t : null;
+}
+
+function finishTransfer(t) {
+  const slot = t.kind === 'up' ? 'upload' : 'download';
+  if (_transfers[slot] === t) _transfers[slot] = null;
+  t.file = null;
+  t.parts = null;
+  pumpTransfers();
+}
+
+function failTransfer(t, text) {
+  t.state = 'failed';
+  t.error = text;
+  finishTransfer(t);
+}
+
+function succeedTransfer(t, note) {
+  t.state = 'done';
+  t.note = note;
+  finishTransfer(t);
+  setTimeout(() => dismissTransfer(t), TRANSFER_DONE_LINGER_MS);
+}
+
+function dismissTransfer(t) {
+  const i = _transfers.list.indexOf(t);
+  if (i < 0) return;
+  _transfers.list.splice(i, 1);
+  renderTransfers();
+}
+
+// The × on a row: cancels one that is queued or under way, clears one that ended.
+function cancelTransfer(t) {
+  if (t.state === 'queued') {
+    dismissTransfer(t);
+  } else if (t.state === 'starting' || t.state === 'active') {
+    // The server answers with transfer_error 'cancelled' once it has let go
+    // of the host's side; only then is the slot free for the next one.
+    wsSend('transfer_cancel', { id: t.id });
+    t.state = 'cancelling';
+    t.file = null;
+    t.parts = null;
+    renderTransfers();
+  } else if (t.state !== 'cancelling') {
+    dismissTransfer(t);
+  }
+}
+
+// The socket closed: whatever was under way is gone at the server too.
+function failTransfers(text) {
+  _transfers.list.forEach((t) => {
+    if (t.state !== 'done' && t.state !== 'failed') {
+      t.state = 'failed';
+      t.error = text;
+      t.file = null;
+      t.parts = null;
+    }
+  });
+  _transfers.upload = null;
+  _transfers.download = null;
+  renderTransfers();
+}
+
+function transferFrame(id, bytes) {
+  const frame = new Uint8Array(4 + bytes.byteLength);
+  new DataView(frame.buffer).setUint32(0, id);
+  frame.set(new Uint8Array(bytes), 4);
+  return frame;
+}
+
+function onUploadReady(msg) {
+  const t = activeTransfer('upload', msg.id);
+  if (!t || t.state !== 'starting') return;
+  t.state = 'active';
+  t.socket = ws;
+  sendUploadChunks(t);
+  renderTransfers();
+}
+
+// Reads and sends the next chunks, as far as the window allows.
+async function sendUploadChunks(t) {
+  if (t.reading) return;
+  t.reading = true;
+  try {
+    while (t.state === 'active' && t.sent < t.size) {
+      const end = Math.min(t.size, t.sent + TRANSFER_CHUNK);
+      if (end - t.acked > TRANSFER_WINDOW) return;   // the server would refuse it
+      const bytes = await t.file.slice(t.sent, end).arrayBuffer();
+      if (t.state !== 'active') return;
+      if (ws !== t.socket || ws.readyState !== WebSocket.OPEN) return;   // onclose fails it
+      ws.send(transferFrame(t.id, bytes));
+      t.sent = end;
+    }
+  } catch (_) {
+    // The file could not be read: moved, or access withdrawn on the device.
+    if (t.state === 'active') {
+      t.error = 'The file could not be read on this device.';
+      cancelTransfer(t);
+    }
+  } finally {
+    t.reading = false;
+  }
+}
+
+function onUploadAck(msg) {
+  const t = activeTransfer('upload', msg.id);
+  if (!t || t.state !== 'active') return;
+  t.acked = msg.received;
+  sendUploadChunks(t);
+  updateTransferRow(t);
+}
+
+function onUploadDone(msg) {
+  const t = activeTransfer('upload', msg.id);
+  if (!t) return;
+  t.acked = t.size;
+  succeedTransfer(t, msg.name && msg.name !== t.name ? `Saved as ${msg.name}` : 'Uploaded');
+  // The folder it went to, if it is on screen, shows it now.
+  if (_files.open && !_files.file && !_files.pending
+      && _files.host === t.host && _files.dir === t.dir) {
+    requestFileDir(_files.dir);
+  }
+}
+
+function onDownloadReady(msg) {
+  const t = activeTransfer('download', msg.id);
+  if (!t || t.state !== 'starting') return;
+  t.state = 'active';
+  t.size = msg.size;
+  if (msg.name) t.name = msg.name;
+  t.parts = [];
+  renderTransfers();
+}
+
+function onTransferFrame(buffer) {
+  if (buffer.byteLength < 4) return;
+  const id = new DataView(buffer).getUint32(0);
+  const t = activeTransfer('download', id);
+  if (!t || t.state !== 'active') return;   // one cancelled, still draining
+  t.parts.push(new Uint8Array(buffer, 4));
+  t.received += buffer.byteLength - 4;
+  if (t.received - t.acked >= TRANSFER_ACK_EVERY || t.received === t.size) {
+    t.acked = t.received;
+    wsSend('download_ack', { id: t.id, received: t.received });
+  }
+  updateTransferRow(t);
+}
+
+function onDownloadDone(msg) {
+  const t = activeTransfer('download', msg.id);
+  if (!t) return;
+  if (t.state === 'cancelling') {   // it ended before the cancel arrived
+    failTransfer(t, t.error || TRANSFER_ERRORS.cancelled);
+    return;
+  }
+  if (t.state !== 'active') return;
+  if (t.received !== msg.size) {
+    failTransfer(t, 'Some of the file went missing on the way.');
+    return;
+  }
+  saveBlob(new Blob(t.parts), t.name);
+  succeedTransfer(t, 'Downloaded');
+}
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.rel = 'noopener';
+  a.hidden = true;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  // Long enough for the browser to have taken it, even a big one.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+function onTransferError(msg) {
+  const t = activeTransfer('upload', msg.id) || activeTransfer('download', msg.id);
+  if (!t) return;
+  if (t.state === 'cancelling') {
+    failTransfer(t, t.error || TRANSFER_ERRORS.cancelled);
+    return;
+  }
+  failTransfer(t, transferErrorText(msg.code, msg.size));
+}
+
+function transferStatusText(t) {
+  const arrow = t.kind === 'up' ? '↑' : '↓';
+  const where = t.host === 'local' ? '' : ` · ${t.host}`;
+  switch (t.state) {
+    case 'queued':     return `${arrow} Waiting${where}`;
+    case 'starting':   return `${arrow} Starting${where}`;
+    case 'cancelling': return `${arrow} Cancelling…`;
+    case 'done':       return `${arrow} ${t.note}${where}`;
+    case 'failed':     return `${arrow} ${t.error}`;
+  }
+  const done = t.kind === 'up' ? t.acked : t.received;
+  return `${arrow} ${formatFileSize(done)} of ${formatFileSize(t.size)}${where}`;
+}
+
+function transferFraction(t) {
+  if (t.state === 'done') return 1;
+  if (t.state !== 'active' || !t.size) return 0;
+  return (t.kind === 'up' ? t.acked : t.received) / t.size;
+}
+
+function renderTransfers() {
+  const box = document.getElementById('file-transfers');
+  box.replaceChildren();
+  box.hidden = !_transfers.list.length;
+  _transfers.list.forEach((t) => {
+    const row = document.createElement('div');
+    row.className = 'transfer' + (t.state === 'failed' ? ' failed' : '');
+    const name = document.createElement('div');
+    name.className = 'transfer-name';
+    name.textContent = t.name;
+    name.title = t.kind === 'up' ? joinPath(t.dir, t.name) : t.path;
+    const bar = document.createElement('div');
+    bar.className = 'transfer-bar';
+    bar.appendChild(document.createElement('div'));
+    const status = document.createElement('div');
+    status.className = 'transfer-status';
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'transfer-x';
+    x.textContent = '×';
+    const ended = t.state === 'done' || t.state === 'failed';
+    x.setAttribute('aria-label', `${ended ? 'Clear' : 'Cancel'} ${t.name}`);
+    x.title = ended ? 'Clear' : 'Cancel';
+    x.addEventListener('click', () => cancelTransfer(t));
+    row.append(name, x, bar, status);
+    box.appendChild(row);
+    t.row = { bar: bar.firstChild, status };
+    updateTransferRow(t, true);
+  });
+}
+
+// Progress comes a chunk at a time; a row is redrawn at most once a frame.
+function updateTransferRow(t, now) {
+  if (!t.row) return;
+  if (!now) {
+    if (t.rowPending) return;
+    t.rowPending = true;
+    requestAnimationFrame(() => {
+      t.rowPending = false;
+      updateTransferRow(t, true);
+    });
+    return;
+  }
+  t.row.bar.style.width = `${(transferFraction(t) * 100).toFixed(1)}%`;
+  t.row.status.textContent = transferStatusText(t);
+}
+
+document.getElementById('file-upload').addEventListener('click', () => {
+  document.getElementById('file-upload-input').click();
+});
+document.getElementById('file-upload-input').addEventListener('change', (ev) => {
+  queueUploads(ev.target.files);
+  ev.target.value = '';   // choosing the same file again is a change too
+});
+document.getElementById('file-download').addEventListener('click', () => {
+  if (_files.file) startDownload(_files.file.path);
+});
+(function setupFileDrop() {
+  const body = document.getElementById('file-body');
+  const accepts = (ev) => _files.open && !_files.file && !!_files.dir
+    && Array.from(ev.dataTransfer?.types || []).includes('Files');
+  body.addEventListener('dragover', (ev) => {
+    if (!accepts(ev)) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = 'copy';
+    body.classList.add('drop-target');
+  });
+  body.addEventListener('dragleave', (ev) => {
+    if (!body.contains(ev.relatedTarget)) body.classList.remove('drop-target');
+  });
+  body.addEventListener('drop', (ev) => {
+    body.classList.remove('drop-target');
+    if (!accepts(ev)) return;
+    ev.preventDefault();
+    queueUploads(ev.dataTransfer.files);
+  });
+})();
 
 // ─── Soft keyboard / viewport handling (touch devices) ───────────────────────
 // On iOS, `height: 100vh` returns the LARGEST possible viewport (URL bar hidden),

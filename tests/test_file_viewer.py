@@ -126,3 +126,179 @@ equal(documentPath('/other/link/../plot%20one.png?raw=1', '/work/README.md'),
       '/other/link/../plot one.png');
 equal(documentPath('#heading', '/work/README.md'), '');
 """)
+
+
+@unittest.skipUnless(JS, 'requires Node.js or GJS')
+class FileTransferJsTest(unittest.TestCase):
+    """The browser's side of uploads and downloads (see "File transfers" in
+    app.js), against a fake socket."""
+
+    def run_js(self, scenario):
+        start = APP.index('const TRANSFER_LIMIT')
+        section = APP[start:APP.index("document.getElementById('file-upload')", start)]
+        helpers = '\n'.join(function(name) for name in (
+            'nextFileId', 'joinPath', 'baseName', 'formatFileSize'))
+        harness = """
+const out = typeof print === 'function' ? print : console.log;
+const assert = (ok, what) => { if (!ok) throw new Error('assertion failed: ' + (what || '')); };
+const equal = (a, b) => assert(JSON.stringify(a) === JSON.stringify(b),
+                               JSON.stringify(a) + ' !== ' + JSON.stringify(b));
+const FILE_ERRORS = {host_changed: 'The host changed.'};
+const _files = {lastId: 0, open: false, host: 'local', dir: '/work', file: null, pending: null};
+let currentHost = 'local';
+const WebSocket = {OPEN: 1};
+const sent = [], frames = [];
+let ws = {readyState: 1, send: (data) => frames.push(data)};
+const wsSend = (type, extra) => { sent.push({type, ...extra}); return true; };
+const wsSendType = wsSend;
+const requestAnimationFrame = () => {};
+const Blob = class { constructor(parts) { this.parts = parts; } };
+const requestFileDir = (dir) => sent.push({type: 'list_dir', path: dir});
+let saved = null;
+const saveBlobCalls = [];
+const document = {getElementById: () => ({replaceChildren() {}, hidden: true})};
+// Not the real Blob/File: just enough to slice and read.
+const fakeFile = (name, size) => ({
+  name, size,
+  slice: (a, b) => ({ arrayBuffer: async () => new Uint8Array(b - a).fill(7).buffer }),
+});
+const flush = async () => { for (let i = 0; i < 50; i++) await null; };
+const idOf = (frame) => new DataView(frame.buffer).getUint32(0);
+"""
+        code = harness + helpers + section + """
+// No DOM here: rows are not drawn, and a finished download is just recorded.
+renderTransfers = () => {};
+saveBlob = (blob, name) => saveBlobCalls.push(name);
+(async () => {
+""" + scenario + """
+})().then(() => out('PASS'), (e) => out('FAIL ' + e + '\\n' + e.stack));
+"""
+        flag = '-c' if Path(JS).name == 'gjs' else '-e'
+        result = subprocess.run([JS, flag, code], capture_output=True, text=True, timeout=10)
+        self.assertIn('PASS', result.stdout, result.stdout + result.stderr)
+
+    def test_upload_stays_within_the_window(self):
+        self.run_js("""
+const size = 3 * TRANSFER_WINDOW;
+_files.dir = '/work';
+queueUploads([fakeFile('big.bin', size)]);
+const start = sent.find((m) => m.type === 'upload_start');
+equal([start.dir, start.name, start.size, start.host], ['/work', 'big.bin', size, 'local']);
+onUploadReady({id: start.id});
+await flush();
+let bytes = frames.reduce((n, f) => n + f.length - 4, 0);
+assert(bytes <= TRANSFER_WINDOW && bytes > TRANSFER_WINDOW - TRANSFER_CHUNK, 'window ' + bytes);
+assert(frames.every((f) => idOf(f) === start.id), 'frame ids');
+// Acks open the window again, until all of it is sent.
+while (_transfers.upload && _transfers.upload.sent < size) {
+  onUploadAck({id: start.id, received: _transfers.upload.sent});
+  await flush();
+}
+bytes = frames.reduce((n, f) => n + f.length - 4, 0);
+equal(bytes, size);
+onUploadDone({id: start.id, name: 'big (1).bin', path: '/work/big (1).bin'});
+equal(_transfers.upload, null);
+equal(_transfers.list[0].state, 'done');
+equal(_transfers.list[0].note, 'Saved as big (1).bin');
+""")
+
+    def test_uploads_go_one_at_a_time(self):
+        self.run_js("""
+queueUploads([fakeFile('a', 1), fakeFile('b', 1)]);
+equal(sent.filter((m) => m.type === 'upload_start').map((m) => m.name), ['a']);
+const first = sent[0];
+onUploadReady({id: first.id});
+await flush();
+onUploadDone({id: first.id, name: 'a'});
+equal(sent.filter((m) => m.type === 'upload_start').map((m) => m.name), ['a', 'b']);
+""")
+
+    def test_over_the_limit_never_starts(self):
+        self.run_js("""
+queueUploads([fakeFile('huge', TRANSFER_LIMIT + 1)]);
+equal(sent, []);
+equal(_transfers.list[0].state, 'failed');
+""")
+
+    def test_cancel_waits_for_the_server_before_the_next(self):
+        self.run_js("""
+queueUploads([fakeFile('a', 10), fakeFile('b', 10)]);
+const first = sent[0];
+cancelTransfer(_transfers.list[0]);
+equal(sent[1], {type: 'transfer_cancel', id: first.id});
+equal(sent.length, 2);   // b waits: the server still holds a's slot
+onTransferError({id: first.id, code: 'cancelled'});
+equal(_transfers.list[0].error, 'Cancelled.');
+equal(sent[2].type, 'upload_start');
+equal(sent[2].name, 'b');
+""")
+
+    def test_download_gathers_acks_and_saves(self):
+        self.run_js("""
+startDownload('/work/data.bin');
+const start = sent[0];
+equal([start.type, start.path], ['download_start', '/work/data.bin']);
+const size = TRANSFER_ACK_EVERY * 2 + 5;
+onDownloadReady({id: start.id, size, name: 'data.bin'});
+const frame = (n) => {
+  const f = new Uint8Array(4 + n);
+  new DataView(f.buffer).setUint32(0, start.id);
+  return f.buffer;
+};
+for (let left = size; left > 0; left -= TRANSFER_CHUNK) {
+  onTransferFrame(frame(Math.min(left, TRANSFER_CHUNK)));
+}
+const acks = sent.filter((m) => m.type === 'download_ack').map((m) => m.received);
+// One once a quarter MiB has come (in whole chunks), and one at the end.
+equal(acks, [5 * TRANSFER_CHUNK, size]);
+onDownloadDone({id: start.id, size});
+equal(saveBlobCalls, ['data.bin']);
+equal(_transfers.download, null);
+""")
+
+    def test_frames_of_another_download_are_ignored(self):
+        self.run_js("""
+startDownload('/work/a');
+const id = sent[0].id;
+onDownloadReady({id, size: 10, name: 'a'});
+const f = new Uint8Array(14);
+new DataView(f.buffer).setUint32(0, id + 1);
+onTransferFrame(f.buffer);
+equal(_transfers.download.received, 0);
+""")
+
+    def test_a_download_done_while_cancelling_frees_the_slot(self):
+        self.run_js("""
+startDownload('/work/a');
+startDownload('/work/b');
+const id = sent[0].id;
+onDownloadReady({id, size: 0, name: 'a'});
+cancelTransfer(_transfers.list[0]);
+onDownloadDone({id, size: 0});
+equal(_transfers.list[0].state, 'failed');
+equal(sent.filter((m) => m.type === 'download_start').map((m) => m.path), ['/work/a', '/work/b']);
+""")
+
+    def test_a_dropped_socket_fails_what_was_under_way(self):
+        self.run_js("""
+queueUploads([fakeFile('a', 10)]);
+startDownload('/work/b');
+failTransfers('dropped');
+equal(_transfers.list.map((t) => [t.state, t.error]), [['failed', 'dropped'], ['failed', 'dropped']]);
+equal([_transfers.upload, _transfers.download], [null, null]);
+""")
+
+    def test_another_host_is_refused_before_it_starts(self):
+        self.run_js("""
+queueUploads([fakeFile('a', 10)]);
+const first = sent[0];
+_files.host = 'local';
+currentHost = 'lan-box';
+queueUploads([fakeFile('b', 10)]);
+onUploadReady({id: first.id});
+await flush();
+onUploadAck({id: first.id, received: 10});
+onUploadDone({id: first.id, name: 'a'});
+equal(_transfers.list[1].state, 'failed');
+equal(sent.filter((m) => m.type === 'upload_start').length, 1);
+""")

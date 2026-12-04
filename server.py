@@ -420,8 +420,10 @@ class ClientConnection:
         self._closed = False
         self._close_task = None
         self._writer_task = asyncio.create_task(self._writer())
+        self.upload = None      # the _Upload under way, if any
+        self.download = None    # the _Download under way, if any
 
-    async def send(self, data: str) -> None:
+    async def send(self, data: str | bytes) -> None:
         async with self._send_lock:
             await self.websocket.send(data)
 
@@ -540,6 +542,12 @@ _MESSAGE_FIELDS = {
     'list_dir': ({'type', 'id', 'host', 'path', 'pane', 'gen'}, {'host'}),
     # `image` reads the whole file, up to IMAGE_READ_LIMIT, for an <img>.
     'read_file': ({'type', 'id', 'host', 'path', 'image'}, {'host', 'path'}),
+    # File transfers (see "file transfer" below). The bytes go as binary frames.
+    'upload_start': ({'type', 'id', 'host', 'dir', 'name', 'size'},
+                     {'id', 'host', 'dir', 'name', 'size'}),
+    'download_start': ({'type', 'id', 'host', 'path'}, {'id', 'host', 'path'}),
+    'download_ack': ({'type', 'id', 'received'}, {'id', 'received'}),
+    'transfer_cancel': ({'type', 'id'}, {'id'}),
 }
 
 _RESTORE_MODES = {'auto', 'replace', 'duplicate', 'skip'}
@@ -659,6 +667,20 @@ def _validated_message(raw: str | bytes) -> dict:
             raise PolicyViolation('unknown pane')
         if 'image' in msg and not isinstance(msg['image'], bool):
             raise PolicyViolation('invalid image flag')
+    elif msg_type in {'upload_start', 'download_start', 'download_ack', 'transfer_cancel'}:
+        if not _transfer_id(msg['id']):
+            raise PolicyViolation('invalid transfer id')
+        if 'host' in msg:
+            _msg_host(msg)
+        # Like list_dir's path, a dir, name or path the host can't take is
+        # answered with an error, not a closed socket: only types are checked.
+        for key in ('dir', 'name', 'path'):
+            if key in msg and not isinstance(msg[key], str):
+                raise PolicyViolation('invalid transfer target')
+        for key in ('size', 'received'):
+            if key in msg and (isinstance(msg[key], bool) or not isinstance(msg[key], int)
+                               or msg[key] < 0):
+                raise PolicyViolation('invalid transfer size')
     return msg
 
 
@@ -687,11 +709,25 @@ async def ws_handler(websocket: ServerConnection) -> None:
 
         async for raw in websocket:
             try:
-                msg = _validated_message(raw)
+                if isinstance(raw, bytes):
+                    # An upload's bytes, or a stale frame from one just
+                    # cancelled: that costs a control token like any message.
+                    if _on_upload_chunk(client, raw):
+                        continue
+                    msg = None
+                else:
+                    msg = _validated_message(raw)
             except PolicyViolation as exc:
                 log.warning('ws policy violation: %s', exc)
                 await client.close(1008, str(exc)[:120])
                 break
+            if msg is None:
+                if not client.control_bucket.consume():
+                    await client.close(1008, 'control rate exceeded')
+                    break
+                continue
+            if msg['type'] == 'download_ack' and _on_download_ack(client, msg):
+                continue
             if msg['type'] == 'input':
                 charge = max(64, len(msg['data'].encode('utf-8')))
                 if not client.input_bucket.consume(charge):
@@ -708,6 +744,7 @@ async def ws_handler(websocket: ServerConnection) -> None:
         log.error('ws error: %s', type(exc).__name__)
     finally:
         _clients.discard(client)
+        _stop_transfers(client)
         for owner, answer in list(_auth_prompts.values()):
             if owner is client and not answer.done():
                 answer.set_result(None)
@@ -1546,6 +1583,18 @@ async def _handle_msg(websocket, msg: dict) -> None:
     elif t in {'list_dir', 'read_file'}:
         _queue_file_request(websocket, msg)
 
+    elif t == 'upload_start':
+        _start_upload(websocket, msg)
+
+    elif t == 'download_start':
+        _start_download(websocket, msg)
+
+    elif t == 'download_ack':
+        pass   # recorded by _on_download_ack before the rate check
+
+    elif t == 'transfer_cancel':
+        _cancel_transfer(websocket, msg['id'])
+
     elif t == 'delete_layout':
         name = _layout_name(msg.get('name'))
         if _layout_lock.locked():
@@ -1812,6 +1861,403 @@ def _queue_file_request(client, msg: dict) -> asyncio.Task | None:
             _file_requests.pop(client, None)
 
     return asyncio.ensure_future(run(msg))
+
+
+# ──────────────────────────────────────────── file transfer
+#
+# Files go between the browser and the host being viewed over the same
+# WebSocket, as binary frames: a 4-byte transfer id (big-endian), then up to
+# TRANSFER_CHUNK bytes. The receiver acknowledges what it has taken, and the
+# sender keeps at most TRANSFER_WINDOW unacknowledged, so a transfer never
+# piles up in the socket ahead of the pane output. A browser runs at most one
+# upload and one download at a time; it queues the rest itself.
+
+TRANSFER_LIMIT = 2 * 1024 ** 3
+TRANSFER_CHUNK = 60 * 1024            # with its id, under WS_MAX_MESSAGE_BYTES
+TRANSFER_WINDOW = 1024 * 1024
+TRANSFER_ACK_EVERY = 256 * 1024
+TRANSFER_IDLE_TIMEOUT = 60.0          # no progress either way for this long ends it
+TRANSFER_FINISH_TIMEOUT = 60.0        # the host's last steps: a size check, a rename
+MAX_FILE_NAME_BYTES = 255
+_TRANSFER_ID_BYTES = 4
+
+_TRANSFER_ERRORS = {
+    **_FILE_ERRORS,
+    16: 'incomplete',     # the upload ended short: cancelled, or the browser went away
+    17: 'write_failed',   # the disk is full, say
+    18: 'name_taken',     # name (1) … name (999) all exist
+}
+
+# The file's size on one line, then the file itself: no more than that size,
+# should it grow meanwhile. Exit 15 after the size line if it is over
+# TRANSFER_LIMIT.
+_DOWNLOAD_FILE = (
+    'IFS= read -r p; '
+    '[ -e "$p" ] || exit 10; [ -d "$p" ] && exit 13; [ -f "$p" ] || exit 14; '
+    '[ -r "$p" ] || exit 12; '
+    's=$(wc -c < "$p") || exit 12; s=$((s)); printf "%s\\n" "$s"; '
+    f'[ "$s" -le {TRANSFER_LIMIT} ] || exit 15; '
+    'exec head -c "$s" < "$p"'
+)
+
+# Five lines — folder, name, the name's stem and extension, size — then the
+# file's bytes. They go to a hidden temporary file in the folder, which takes
+# the name only once all of them have arrived, so a failed upload never
+# leaves half a file behind, nor replaces one. A name already taken becomes
+# "stem (1).ext", "stem (2).ext" …: ln (or, with no hard links, mv -n) never
+# overwrites, even a file that appears meanwhile. "R" on a line says the
+# folder is fine and the bytes can come; the name used is the last line.
+#
+# The upload is cut short by closing stdin, not by a signal: head ends early,
+# the size check fails and the EXIT trap deletes the temporary file. ssh going
+# away has the same effect on the far side.
+_UPLOAD_FILE = (
+    'IFS= read -r d; IFS= read -r n; IFS= read -r b; IFS= read -r x; IFS= read -r s; '
+    '[ -e "$d" ] || exit 10; [ -d "$d" ] || exit 11; '
+    '{ [ -w "$d" ] && [ -x "$d" ]; } || exit 12; '
+    't=$(mktemp "$d/.web-tmux-upload.XXXXXX" 2>/dev/null) || exit 17; '
+    "trap 'rm -f -- \"$t\"' EXIT; trap 'exit 16' HUP INT TERM PIPE; "
+    'printf "R\\n"; '
+    'head -c "$s" > "$t" || exit 17; '
+    '[ "$(($(wc -c < "$t")))" -eq "$s" ] || exit 16; '
+    'chmod "$(printf %o $((0666 & ~0$(umask))))" "$t" 2>/dev/null; '
+    'f=$n; i=0; '
+    'while :; do '
+    'if [ ! -e "$d/$f" ] && [ ! -L "$d/$f" ]; then '
+    'ln -- "$t" "$d/$f" 2>/dev/null && break; '
+    'if [ ! -e "$d/$f" ] && [ ! -L "$d/$f" ]; then '
+    'mv -n -- "$t" "$d/$f" 2>/dev/null; [ -e "$t" ] || break; '
+    'fi; '
+    'fi; '
+    'i=$((i + 1)); [ "$i" -le 999 ] || exit 18; f="$b ($i)$x"; '
+    'done; '
+    'printf "%s\\n" "$f"'
+)
+
+
+def _file_name(value) -> str:
+    """`value` if it can name a file in a folder, else ''."""
+    if (not isinstance(value, str) or value in ('', '.', '..')
+            or any(ch in value for ch in '/\r\n\0')):
+        return ''
+    try:
+        size = len(value.encode('utf-8'))
+    except UnicodeEncodeError:
+        return ''
+    return value if size <= MAX_FILE_NAME_BYTES else ''
+
+
+def _name_parts(name: str) -> tuple[str, str]:
+    """('report', '.pdf') for 'report.pdf'. The extension is what follows the
+    last dot, and a leading dot is part of the stem: '.bashrc' has none."""
+    dot = name.rfind('.')
+    if dot <= 0:
+        return name, ''
+    return name[:dot], name[dot:]
+
+
+def _transfer_id(value) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and 0 <= value < 2 ** 31
+
+
+class _Upload:
+    def __init__(self, tid: int, host: TmuxHost, size: int) -> None:
+        self.id = tid
+        self.host = host
+        self.size = size
+        self.proc = None
+        self.ready = False      # the host is waiting for the bytes
+        self.received = 0       # taken from the browser
+        self.acked = 0          # written to the host, and said so
+        self.chunks: asyncio.Queue[bytes | None] = asyncio.Queue()   # None: stop
+        self.cancelled = False
+        self.stalled = False
+        self.task = None
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        self.chunks.put_nowait(None)
+
+
+class _Download:
+    def __init__(self, tid: int, host: TmuxHost) -> None:
+        self.id = tid
+        self.host = host
+        self.proc = None
+        self.sent = 0
+        self.acked = 0          # what the browser says it has
+        self.acked_event = asyncio.Event()
+        self.cancelled = False
+        self.task = None
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        if self.proc is not None:
+            tmux_hosts.kill_process(self.proc)
+        self.acked_event.set()
+
+
+async def _send_transfer_error(client, tid: int, code: str, **extra) -> None:
+    with contextlib.suppress(ConnectionClosed):
+        await client.send(json.dumps({'type': 'transfer_error', 'id': tid, 'code': code, **extra}))
+
+
+async def _finish_process(proc, timeout: float = TRANSFER_FINISH_TIMEOUT) -> int:
+    """The exit status, once it has one; killed and -9 if it takes too long."""
+    try:
+        return await asyncio.wait_for(proc.wait(), timeout)
+    except asyncio.TimeoutError:
+        tmux_hosts.kill_process(proc)
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        return -signal.SIGKILL
+
+
+def _transfer_target(client, msg: dict) -> tuple[TmuxHost | None, str]:
+    """The host to transfer with, or the reason there is none."""
+    host = tmux.host
+    if msg['host'] != host.name:
+        return None, 'host_changed'
+    busy = getattr(client, 'upload' if msg['type'] == 'upload_start' else 'download', None)
+    return (None, 'busy') if busy is not None else (host, '')
+
+
+def _start_upload(client, msg: dict) -> asyncio.Task | None:
+    tid = msg['id']
+    host, code = _transfer_target(client, msg)
+    directory, name, size = _file_path(msg['dir']), _file_name(msg['name']), msg['size']
+    if not code:
+        if not directory:
+            code = 'invalid_path'
+        elif not name:
+            code = 'invalid_name'
+        elif size > TRANSFER_LIMIT:
+            code = 'too_large'
+    if code:
+        return asyncio.ensure_future(_send_transfer_error(client, tid, code))
+    upload = client.upload = _Upload(tid, host, size)
+    upload.task = asyncio.ensure_future(_run_upload(client, upload, directory, name))
+    return upload.task
+
+
+async def _run_upload(client, upload: _Upload, directory: str, name: str) -> None:
+    code, result = 'unavailable', {}
+    proc = None
+    try:
+        proc = upload.proc = await tmux_hosts.open_shell(upload.host, _UPLOAD_FILE)
+        if proc is None:
+            return
+        stem, ext = _name_parts(name)
+        header = '\n'.join((directory, name, stem, ext, str(upload.size))) + '\n'
+        proc.stdin.write(header.encode('utf-8'))
+        try:
+            line = await asyncio.wait_for(proc.stdout.readline(),
+                                          max(upload.host.timeout, 10.0))
+        except asyncio.TimeoutError:
+            line = b''
+        if line == b'R\n' and not upload.cancelled:
+            upload.ready = True
+            await client.send(json.dumps({'type': 'upload_ready', 'id': upload.id}))
+            await _feed_upload(client, upload, proc)
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+        out = b''
+        with contextlib.suppress(asyncio.TimeoutError):
+            out = await asyncio.wait_for(proc.stdout.read(4 * MAX_FILE_NAME_BYTES),
+                                         TRANSFER_FINISH_TIMEOUT)
+        rc = await _finish_process(proc)
+        saved = out.decode('utf-8', errors='surrogateescape').rstrip('\n')
+        if upload.cancelled:
+            code = 'cancelled'
+        elif upload.stalled:
+            code = 'stalled'
+        elif rc == 0 and _file_name(saved):
+            code, result = '', {'name': saved, 'path': _joined_path(directory, saved)}
+        else:
+            code = _TRANSFER_ERRORS.get(rc, 'unavailable')
+    except ConnectionClosed:
+        code = 'cancelled'
+    finally:
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+            tmux_hosts.kill_process(proc, signal.SIGTERM)
+        if getattr(client, 'upload', None) is upload:
+            client.upload = None
+        log.info('upload to host %s: %d bytes, %s', upload.host.name, upload.size, code or 'saved')
+        if code:
+            await _send_transfer_error(client, upload.id, code)
+        else:
+            with contextlib.suppress(ConnectionClosed):
+                await client.send(json.dumps({'type': 'upload_done', 'id': upload.id, **result}))
+
+
+async def _feed_upload(client, upload: _Upload, proc) -> None:
+    """Hands the browser's chunks to the host until all of them are there,
+    the upload is cancelled, or nothing comes for TRANSFER_IDLE_TIMEOUT."""
+    written = 0
+    while written < upload.size:
+        try:
+            chunk = await asyncio.wait_for(upload.chunks.get(), TRANSFER_IDLE_TIMEOUT)
+        except asyncio.TimeoutError:
+            upload.stalled = True
+            return
+        if chunk is None:
+            return
+        try:
+            proc.stdin.write(chunk)
+            await asyncio.wait_for(proc.stdin.drain(), TRANSFER_IDLE_TIMEOUT)
+        except (OSError, asyncio.TimeoutError):
+            return   # the host stopped taking it: its exit status says why
+        written += len(chunk)
+        if written - upload.acked >= TRANSFER_ACK_EVERY or written == upload.size:
+            upload.acked = written
+            await client.send(json.dumps({'type': 'upload_ack', 'id': upload.id,
+                                          'received': written}))
+
+
+def _joined_path(directory: str, name: str) -> str:
+    return f'/{name}' if directory == '/' else f'{directory}/{name}'
+
+
+def _on_upload_chunk(client, data: bytes) -> bool:
+    """Takes a binary frame for the upload under way. False if it belongs to
+    none (one cancelled a moment ago); PolicyViolation if it goes past what
+    the browser was allowed to send."""
+    if len(data) <= _TRANSFER_ID_BYTES:
+        raise PolicyViolation('invalid transfer frame')
+    upload = getattr(client, 'upload', None)
+    tid = int.from_bytes(data[:_TRANSFER_ID_BYTES], 'big')
+    if upload is None or upload.id != tid or not upload.ready or upload.cancelled:
+        return False
+    size = len(data) - _TRANSFER_ID_BYTES
+    if (size > TRANSFER_CHUNK or upload.received + size > upload.size
+            or upload.received + size - upload.acked > TRANSFER_WINDOW):
+        raise PolicyViolation('upload past its window')
+    upload.received += size
+    upload.chunks.put_nowait(data[_TRANSFER_ID_BYTES:])
+    return True
+
+
+def _start_download(client, msg: dict) -> asyncio.Task | None:
+    tid = msg['id']
+    host, code = _transfer_target(client, msg)
+    path = _file_path(msg['path'])
+    if not code and not path:
+        code = 'invalid_path'
+    if code:
+        return asyncio.ensure_future(_send_transfer_error(client, tid, code))
+    download = client.download = _Download(tid, host)
+    download.task = asyncio.ensure_future(_run_download(client, download, path))
+    return download.task
+
+
+async def _run_download(client, download: _Download, path: str) -> None:
+    code, extra = 'unavailable', {}
+    proc = None
+    try:
+        proc = download.proc = await tmux_hosts.open_shell(download.host, _DOWNLOAD_FILE)
+        if proc is None:
+            return
+        if download.cancelled:   # while ssh was starting
+            tmux_hosts.kill_process(proc)
+        proc.stdin.write(f'{path}\n'.encode('utf-8'))
+        with contextlib.suppress(OSError):
+            await proc.stdin.drain()
+            proc.stdin.close()
+        try:
+            line = await asyncio.wait_for(proc.stdout.readline(),
+                                          max(download.host.timeout, 10.0))
+        except asyncio.TimeoutError:
+            line = b''
+        size = int(line) if line.endswith(b'\n') and line[:-1].isdigit() else -1
+        if 0 <= size <= TRANSFER_LIMIT and not download.cancelled:
+            await client.send(json.dumps({'type': 'download_ready', 'id': download.id,
+                                          'size': size, 'name': _base_name(path)}))
+            if not await _pump_download(client, download, proc):
+                code = 'stalled'
+                return
+        rc = await _finish_process(proc)
+        if download.cancelled:
+            code = 'cancelled'
+        elif rc == 15 and size >= 0:
+            code, extra = 'too_large', {'size': size}
+        elif rc != 0:
+            code = _TRANSFER_ERRORS.get(rc, 'unavailable')
+        elif download.sent != size:
+            code = 'changed'
+        else:
+            code = ''
+    except ConnectionClosed:
+        code = 'cancelled'
+    finally:
+        if proc is not None:
+            tmux_hosts.kill_process(proc)
+        if getattr(client, 'download', None) is download:
+            client.download = None
+        log.info('download from host %s: %d bytes, %s', download.host.name, download.sent,
+                 code or 'sent')
+        if code:
+            await _send_transfer_error(client, download.id, code, **extra)
+        else:
+            with contextlib.suppress(ConnectionClosed):
+                await client.send(json.dumps({'type': 'download_done', 'id': download.id,
+                                              'size': download.sent}))
+
+
+async def _pump_download(client, download: _Download, proc) -> bool:
+    """Sends the file as the browser takes it; False if it stopped taking it
+    (or the host stopped sending) for TRANSFER_IDLE_TIMEOUT."""
+    head = download.id.to_bytes(_TRANSFER_ID_BYTES, 'big')
+    while not download.cancelled:
+        # A whole chunk must fit: the browser holds us to the window.
+        while (download.sent + TRANSFER_CHUNK - download.acked > TRANSFER_WINDOW
+               and not download.cancelled):
+            download.acked_event.clear()
+            try:
+                await asyncio.wait_for(download.acked_event.wait(), TRANSFER_IDLE_TIMEOUT)
+            except asyncio.TimeoutError:
+                return False
+        try:
+            chunk = await asyncio.wait_for(proc.stdout.read(TRANSFER_CHUNK), TRANSFER_IDLE_TIMEOUT)
+        except asyncio.TimeoutError:
+            return False
+        if not chunk or download.cancelled:
+            return True
+        await client.send(head + chunk)
+        download.sent += len(chunk)
+    return True
+
+
+def _on_download_ack(client, msg: dict) -> bool:
+    """Records how much of its download the browser has. True if the ack
+    moved it on by a chunk or more (or to the end): those need no control
+    token, as at most one is due per chunk sent."""
+    download = getattr(client, 'download', None)
+    received = msg['received']
+    if download is None or download.id != msg['id'] or not download.acked <= received <= download.sent:
+        return False
+    moved = received - download.acked
+    download.acked = received
+    download.acked_event.set()
+    return moved >= TRANSFER_CHUNK or (moved > 0 and received == download.sent)
+
+
+def _cancel_transfer(client, tid: int) -> None:
+    for transfer in (getattr(client, 'upload', None), getattr(client, 'download', None)):
+        if transfer is not None and transfer.id == tid:
+            transfer.cancel()
+
+
+def _stop_transfers(client) -> None:
+    """The browser went away: neither side of its transfers is wanted."""
+    for transfer in (getattr(client, 'upload', None), getattr(client, 'download', None)):
+        if transfer is not None:
+            transfer.cancel()
+
+
+def _base_name(path: str) -> str:
+    return path.rstrip('/').rpartition('/')[2] or '/'
 
 
 # ──────────────────────────────────────────── main
