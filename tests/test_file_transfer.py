@@ -79,9 +79,17 @@ class UploadScriptTest(_Base):
         stem, ext = server._name_parts(name)
         size = len(data) if size is None else size
         head = '\n'.join((folder or self.dir, name, stem, ext, str(size))) + '\n'
-        result = subprocess.run(['sh', '-c', server._UPLOAD_FILE], input=head.encode() + data,
-                                capture_output=True)
-        return result.returncode, result.stdout.decode()
+        with subprocess.Popen(['sh', '-c', server._UPLOAD_FILE], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            proc.stdin.write(head.encode() + data)
+            proc.stdin.flush()
+            ready = b''
+            if len(data) == size:
+                ready = proc.stdout.readline()
+                if ready == b'R\n' and proc.stdout.readline() == b'W\n':
+                    proc.stdin.write(b'C\n')
+            out, _ = proc.communicate(timeout=5)
+            return proc.returncode, (ready + out).decode()
 
     def test_saves_the_file(self):
         self.assertEqual(self.upload('a.txt', b'hello'), (0, 'R\na.txt\n'))
@@ -102,6 +110,11 @@ class UploadScriptTest(_Base):
         os.symlink('nowhere', self.path('x'))
         self.assertEqual(self.upload('x', b'data'), (0, 'R\nx (1)\n'))
         self.assertTrue(os.path.islink(self.path('x')))
+
+    def test_directory_counts_as_taken(self):
+        os.mkdir(self.path('report.txt'))
+        self.assertEqual(self.upload('report.txt', b'data'), (0, 'R\nreport (1).txt\n'))
+        self.assertEqual(os.listdir(self.path('report.txt')), [])
 
     def test_dotfiles_and_awkward_names(self):
         self.assertEqual(self.upload('.bashrc', b''), (0, 'R\n.bashrc\n'))
@@ -260,6 +273,55 @@ class UploadTest(_Base):
         self.assertEqual(client.sent[-1], {'type': 'transfer_error', 'id': 7, 'code': 'cancelled'})
         self.assertEqual(os.listdir(self.dir), [])
 
+    def test_cancel_with_the_entire_file_queued(self):
+        async def scenario():
+            client = _Client()
+            task = self.start(client, size=3)
+            await until(lambda: client.of_type('upload_ready'))
+            self.assertTrue(server._on_upload_chunk(client, frame(7, b'all')))
+            server._cancel_transfer(client, 7)
+            await task
+            return client
+
+        client = asyncio.run(scenario())
+        self.assertEqual(client.sent[-1]['code'], 'cancelled')
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_cancel_after_all_bytes_written_before_commit(self):
+        class CancellingClient(_Client):
+            async def send(self, data):
+                await super().send(data)
+                if self.sent[-1]['type'] == 'upload_ack':
+                    server._cancel_transfer(self, 7)
+
+        async def scenario():
+            client = CancellingClient()
+            task = self.start(client, size=3)
+            await self.send_all(client, b'all')
+            await task
+            return client
+
+        client = asyncio.run(scenario())
+        self.assertEqual(client.sent[-1]['code'], 'cancelled')
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_cancel_after_commit_reports_the_saved_file(self):
+        async def scenario():
+            client = _Client()
+            finish = server._finish_process
+
+            async def cancel_after_publish(proc):
+                server._cancel_transfer(client, 7)
+                return await finish(proc)
+
+            with patch.object(server, '_finish_process', cancel_after_publish):
+                await self.start(client, size=0)
+            return client
+
+        client = asyncio.run(scenario())
+        self.assertEqual(client.sent[-1]['type'], 'upload_done')
+        self.assertTrue(os.path.isfile(self.path('up.bin')))
+
     def test_the_browser_going_away_stops_it(self):
         async def scenario():
             client = _Client()
@@ -288,9 +350,14 @@ class UploadTest(_Base):
             upload = client.upload
             upload.acked = 0
             # Hold the host's side back, so nothing is acknowledged meanwhile.
-            upload.received = server.TRANSFER_WINDOW - 10
-            with self.assertRaises(server.PolicyViolation):
+            with self.assertRaisesRegex(server.PolicyViolation, 'invalid upload chunk size'):
                 server._on_upload_chunk(client, frame(7, b'x' * 11))
+            upload.received = server.TRANSFER_WINDOW // server.TRANSFER_CHUNK * server.TRANSFER_CHUNK
+            with self.assertRaisesRegex(server.PolicyViolation, 'upload past its window'):
+                server._on_upload_chunk(client, frame(7, b'x' * server.TRANSFER_CHUNK))
+            upload.received = upload.size
+            with self.assertRaisesRegex(server.PolicyViolation, 'invalid upload chunk size'):
+                server._on_upload_chunk(client, frame(7, b'x'))
             with self.assertRaises(server.PolicyViolation):
                 server._on_upload_chunk(client, frame(7, b''))
             with self.assertRaises(server.PolicyViolation):
@@ -378,7 +445,7 @@ class DownloadTest(_Base):
             await asyncio.sleep(0.1)
             sent = sum(len(f) - 4 for f in client.frames)
             server._cancel_transfer(client, 9)
-            await task
+            await asyncio.wait_for(task, 3)
             return client, sent
         client, sent = asyncio.run(scenario())
         self.assertGreater(sent, server.TRANSFER_WINDOW - server.TRANSFER_CHUNK)

@@ -1877,7 +1877,7 @@ TRANSFER_CHUNK = 60 * 1024            # with its id, under WS_MAX_MESSAGE_BYTES
 TRANSFER_WINDOW = 1024 * 1024
 TRANSFER_ACK_EVERY = 256 * 1024
 TRANSFER_IDLE_TIMEOUT = 60.0          # no progress either way for this long ends it
-TRANSFER_FINISH_TIMEOUT = 60.0        # the host's last steps: a size check, a rename
+TRANSFER_FINISH_TIMEOUT = 60.0        # the host's last steps: a size check, publishing
 MAX_FILE_NAME_BYTES = 255
 _TRANSFER_ID_BYTES = 4
 
@@ -1900,35 +1900,34 @@ _DOWNLOAD_FILE = (
     'exec head -c "$s" < "$p"'
 )
 
-# Five lines — folder, name, the name's stem and extension, size — then the
-# file's bytes. They go to a hidden temporary file in the folder, which takes
-# the name only once all of them have arrived, so a failed upload never
-# leaves half a file behind, nor replaces one. A name already taken becomes
-# "stem (1).ext", "stem (2).ext" …: ln (or, with no hard links, mv -n) never
-# overwrites, even a file that appears meanwhile. "R" on a line says the
-# folder is fine and the bytes can come; the name used is the last line.
-#
-# The upload is cut short by closing stdin, not by a signal: head ends early,
-# the size check fails and the EXIT trap deletes the temporary file. ssh going
-# away has the same effect on the far side.
+# Read the header, send R, then stage the file. After all bytes are verified,
+# send W and wait for C before publishing. EOF before C discards the upload.
+# Publish with a hard link whose destination is exactly the candidate name.
+# GNU ln -T does this directly. On systems without it, use Perl's link syscall.
 _UPLOAD_FILE = (
     'IFS= read -r d; IFS= read -r n; IFS= read -r b; IFS= read -r x; IFS= read -r s; '
     '[ -e "$d" ] || exit 10; [ -d "$d" ] || exit 11; '
     '{ [ -w "$d" ] && [ -x "$d" ]; } || exit 12; '
-    't=$(mktemp "$d/.web-tmux-upload.XXXXXX" 2>/dev/null) || exit 17; '
-    "trap 'rm -f -- \"$t\"' EXIT; trap 'exit 16' HUP INT TERM PIPE; "
+    'cd -P "$d" || exit 12; '
+    'if ln -T --help >/dev/null 2>&1; then '
+    'publish() { ln -T -- "$1" "$2"; }; '
+    'else command -v perl >/dev/null 2>&1 || exit 17; '
+    """publish() { perl -e 'exit(link($ARGV[0], $ARGV[1]) ? 0 : 1)' -- "$1" "$2"; }; """
+    'fi; '
+    'stage=$(mktemp -d ./.web-tmux-upload.XXXXXX 2>/dev/null) || exit 17; '
+    't="$stage/data"; '
+    "trap 'rm -f -- \"$t\"; rmdir -- \"$stage\"' EXIT; trap 'exit 16' HUP INT TERM PIPE; "
     'printf "R\\n"; '
     'head -c "$s" > "$t" || exit 17; '
     '[ "$(($(wc -c < "$t")))" -eq "$s" ] || exit 16; '
+    'printf "W\\n"; IFS= read -r commit && [ "$commit" = C ] || exit 16; '
     'chmod "$(printf %o $((0666 & ~0$(umask))))" "$t" 2>/dev/null; '
+    'export LC_ALL=C; '
     'f=$n; i=0; '
     'while :; do '
-    'if [ ! -e "$d/$f" ] && [ ! -L "$d/$f" ]; then '
-    'ln -- "$t" "$d/$f" 2>/dev/null && break; '
-    'if [ ! -e "$d/$f" ] && [ ! -L "$d/$f" ]; then '
-    'mv -n -- "$t" "$d/$f" 2>/dev/null; [ -e "$t" ] || break; '
-    'fi; '
-    'fi; '
+    'publish "$t" "./$f" 2>/dev/null && break; '
+    f'[ "${{#f}}" -le {MAX_FILE_NAME_BYTES} ] || exit 18; '
+    '[ -e "./$f" ] || [ -L "./$f" ] || exit 17; '
     'i=$((i + 1)); [ "$i" -le 999 ] || exit 18; f="$b ($i)$x"; '
     'done; '
     'printf "%s\\n" "$f"'
@@ -1976,6 +1975,8 @@ class _Upload:
 
     def cancel(self) -> None:
         self.cancelled = True
+        while not self.chunks.empty():
+            self.chunks.get_nowait()
         self.chunks.put_nowait(None)
 
 
@@ -2043,6 +2044,7 @@ def _start_upload(client, msg: dict) -> asyncio.Task | None:
 async def _run_upload(client, upload: _Upload, directory: str, name: str) -> None:
     code, result = 'unavailable', {}
     proc = None
+    committing = False
     try:
         proc = upload.proc = await tmux_hosts.open_shell(upload.host, _UPLOAD_FILE)
         if proc is None:
@@ -2058,21 +2060,25 @@ async def _run_upload(client, upload: _Upload, directory: str, name: str) -> Non
         if line == b'R\n' and not upload.cancelled:
             upload.ready = True
             await client.send(json.dumps({'type': 'upload_ready', 'id': upload.id}))
-            await _feed_upload(client, upload, proc)
+            if await _feed_upload(client, upload, proc):
+                with contextlib.suppress(asyncio.TimeoutError):
+                    line = await asyncio.wait_for(proc.stdout.readline(), TRANSFER_FINISH_TIMEOUT)
+                    if line == b'W\n' and not upload.cancelled:
+                        proc.stdin.write(b'C\n')
+                        committing = True
         with contextlib.suppress(OSError):
             proc.stdin.close()
         out = b''
         with contextlib.suppress(asyncio.TimeoutError):
-            out = await asyncio.wait_for(proc.stdout.read(4 * MAX_FILE_NAME_BYTES),
-                                         TRANSFER_FINISH_TIMEOUT)
+            out = await asyncio.wait_for(proc.stdout.readline(), TRANSFER_FINISH_TIMEOUT)
         rc = await _finish_process(proc)
         saved = out.decode('utf-8', errors='surrogateescape').rstrip('\n')
-        if upload.cancelled:
+        if committing and rc == 0 and _file_name(saved):
+            code, result = '', {'name': saved, 'path': _joined_path(directory, saved)}
+        elif upload.cancelled and not committing:
             code = 'cancelled'
         elif upload.stalled:
             code = 'stalled'
-        elif rc == 0 and _file_name(saved):
-            code, result = '', {'name': saved, 'path': _joined_path(directory, saved)}
         else:
             code = _TRANSFER_ERRORS.get(rc, 'unavailable')
     except ConnectionClosed:
@@ -2092,28 +2098,28 @@ async def _run_upload(client, upload: _Upload, directory: str, name: str) -> Non
                 await client.send(json.dumps({'type': 'upload_done', 'id': upload.id, **result}))
 
 
-async def _feed_upload(client, upload: _Upload, proc) -> None:
-    """Hands the browser's chunks to the host until all of them are there,
-    the upload is cancelled, or nothing comes for TRANSFER_IDLE_TIMEOUT."""
+async def _feed_upload(client, upload: _Upload, proc) -> bool:
+    """Write the chunks and report whether all the bytes reached the pipe."""
     written = 0
-    while written < upload.size:
+    while written < upload.size and not upload.cancelled:
         try:
             chunk = await asyncio.wait_for(upload.chunks.get(), TRANSFER_IDLE_TIMEOUT)
         except asyncio.TimeoutError:
             upload.stalled = True
-            return
-        if chunk is None:
-            return
+            return False
+        if chunk is None or upload.cancelled:
+            return False
         try:
             proc.stdin.write(chunk)
             await asyncio.wait_for(proc.stdin.drain(), TRANSFER_IDLE_TIMEOUT)
         except (OSError, asyncio.TimeoutError):
-            return   # the host stopped taking it: its exit status says why
+            return False   # the host stopped taking it: its exit status says why
         written += len(chunk)
         if written - upload.acked >= TRANSFER_ACK_EVERY or written == upload.size:
             upload.acked = written
             await client.send(json.dumps({'type': 'upload_ack', 'id': upload.id,
                                           'received': written}))
+    return written == upload.size and not upload.cancelled
 
 
 def _joined_path(directory: str, name: str) -> str:
@@ -2131,8 +2137,10 @@ def _on_upload_chunk(client, data: bytes) -> bool:
     if upload is None or upload.id != tid or not upload.ready or upload.cancelled:
         return False
     size = len(data) - _TRANSFER_ID_BYTES
-    if (size > TRANSFER_CHUNK or upload.received + size > upload.size
-            or upload.received + size - upload.acked > TRANSFER_WINDOW):
+    # Full chunks except at EOF bound the window by frame count as well as bytes.
+    if size != min(TRANSFER_CHUNK, upload.size - upload.received):
+        raise PolicyViolation('invalid upload chunk size')
+    if upload.received + size - upload.acked > TRANSFER_WINDOW:
         raise PolicyViolation('upload past its window')
     upload.received += size
     upload.chunks.put_nowait(data[_TRANSFER_ID_BYTES:])
@@ -2177,6 +2185,9 @@ async def _run_download(client, download: _Download, path: str) -> None:
             if not await _pump_download(client, download, proc):
                 code = 'stalled'
                 return
+        if download.cancelled:
+            code = 'cancelled'
+            return
         rc = await _finish_process(proc)
         if download.cancelled:
             code = 'cancelled'
@@ -2192,7 +2203,8 @@ async def _run_download(client, download: _Download, path: str) -> None:
         code = 'cancelled'
     finally:
         if proc is not None:
-            tmux_hosts.kill_process(proc)
+            with contextlib.suppress(asyncio.TimeoutError, OSError):
+                await asyncio.wait_for(tmux_hosts.stop_shell(proc), TRANSFER_FINISH_TIMEOUT)
         if getattr(client, 'download', None) is download:
             client.download = None
         log.info('download from host %s: %d bytes, %s', download.host.name, download.sent,
@@ -2218,6 +2230,8 @@ async def _pump_download(client, download: _Download, proc) -> bool:
                 await asyncio.wait_for(download.acked_event.wait(), TRANSFER_IDLE_TIMEOUT)
             except asyncio.TimeoutError:
                 return False
+        if download.cancelled:
+            return True
         try:
             chunk = await asyncio.wait_for(proc.stdout.read(TRANSFER_CHUNK), TRANSFER_IDLE_TIMEOUT)
         except asyncio.TimeoutError:
