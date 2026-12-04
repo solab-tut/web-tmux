@@ -4412,7 +4412,7 @@ function saveBlob(blob, name) {
 function onTransferError(msg) {
   const t = activeTransfer('upload', msg.id) || activeTransfer('download', msg.id);
   if (!t) return;
-  if (t.state === 'cancelling') {
+  if (t.state === 'cancelling' && msg.code === 'cancelled') {
     failTransfer(t, t.error || TRANSFER_ERRORS.cancelled);
     return;
   }

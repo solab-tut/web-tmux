@@ -414,6 +414,14 @@ def kill_process(proc: asyncio.subprocess.Process, sig: int = signal.SIGKILL) ->
         os.killpg(proc.pid, sig)
 
 
+async def stop_shell(proc: asyncio.subprocess.Process) -> None:
+    """Stop a streaming shell and drain its stdout so a full pipe can close."""
+    kill_process(proc)
+    proc.stdin.close()
+    await _read_capped(proc.stdout, 0, drain=True)
+    await proc.wait()
+
+
 async def run(host: TmuxHost, *args: str, timeout: float | None = None,
               limit: int = CAPTURE_LIMIT) -> tuple[int, str, str]:
     """One tmux command on `host`."""
