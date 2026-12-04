@@ -209,6 +209,9 @@
         <div class="file-toolbar">
           <div id="file-crumbs"></div>
           <div id="file-meta"></div>
+          <button id="file-upload" class="file-tool" type="button" title="Upload files to this folder">↑ Upload</button>
+          <input id="file-upload-input" type="file" multiple hidden>
+          <button id="file-download" class="file-tool" type="button" title="Download this file" hidden>↓ Download</button>
           <button id="file-hidden" class="file-tool" type="button" aria-pressed="false" title="Show hidden files">.*</button>
           <button id="file-raw" class="file-tool" type="button" aria-pressed="false" title="Show the Markdown source">Raw</button>
           <button id="file-fit" class="file-tool" type="button" aria-pressed="false" title="Show at actual size">1:1</button>
@@ -216,6 +219,7 @@
           <button id="file-reload" class="file-tool" type="button" aria-label="Reload" title="Reload">↻</button>
         </div>
         <div id="file-note" hidden></div>
+        <div id="file-transfers" hidden></div>
         <div id="file-body" tabindex="-1"></div>
       </div>
     </div>
