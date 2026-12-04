@@ -302,3 +302,82 @@ onUploadDone({id: first.id, name: 'a'});
 equal(_transfers.list[1].state, 'failed');
 equal(sent.filter((m) => m.type === 'upload_start').length, 1);
 """)
+
+
+@unittest.skipUnless(JS, 'requires Node.js or GJS')
+class ConfirmTapTest(unittest.TestCase):
+    """A download button asks "Save?" on the first tap (confirmTap)."""
+
+    def run_js(self, scenario):
+        start = APP.index('const CONFIRM_TAP_MS')
+        section = APP[start:APP.index('function transferErrorText(', start)]
+        harness = """
+const out = typeof print === 'function' ? print : console.log;
+const assert = (ok, what) => { if (!ok) throw new Error('assertion failed: ' + (what || '')); };
+const equal = (a, b) => assert(JSON.stringify(a) === JSON.stringify(b),
+                               JSON.stringify(a) + ' !== ' + JSON.stringify(b));
+let now = 1000;
+Date.now = () => now;
+const timers = [];
+const setTimeout = (fn) => { timers.push(fn); return timers.length; };
+const clearTimeout = (id) => { timers[id - 1] = null; };
+const button = (label, aria) => {
+  const attrs = {'aria-label': aria}, classes = new Set();
+  return {
+    textContent: label, title: 'Download',
+    getAttribute: (k) => attrs[k], setAttribute: (k, v) => { attrs[k] = v; },
+    classList: {add: (c) => classes.add(c), remove: (c) => classes.delete(c),
+                has: (c) => classes.has(c)},
+  };
+};
+let runs = 0;
+const action = () => { runs++; };
+"""
+        code = harness + section + scenario + "\nout('PASS');\n"
+        flag = '-c' if Path(JS).name == 'gjs' else '-e'
+        result = subprocess.run([JS, flag, code], capture_output=True, text=True, timeout=10)
+        self.assertIn('PASS', result.stdout, result.stdout + result.stderr)
+
+    def test_first_tap_asks_and_second_downloads(self):
+        self.run_js("""
+const b = button('↓', 'Download a.bin');
+confirmTap(b, 'Save?', action);
+equal([runs, b.textContent, b.getAttribute('aria-label')], [0, 'Save?', 'Confirm: Download a.bin']);
+assert(b.classList.has('armed'));
+now += 800;
+confirmTap(b, 'Save?', action);
+equal([runs, b.textContent, b.getAttribute('aria-label'), b.title], [1, '↓', 'Download a.bin', 'Download']);
+assert(!b.classList.has('armed'));
+""")
+
+    def test_a_double_tap_is_not_a_yes(self):
+        self.run_js("""
+const b = button('↓', 'Download a.bin');
+confirmTap(b, 'Save?', action);
+now += 100;
+confirmTap(b, 'Save?', action);
+equal([runs, b.textContent], [0, 'Save?']);
+now += 400;
+confirmTap(b, 'Save?', action);
+equal(runs, 1);
+""")
+
+    def test_it_goes_back_by_itself(self):
+        self.run_js("""
+const b = button('↓', 'Download a.bin');
+confirmTap(b, 'Save?', action);
+timers.forEach((fn) => fn && fn());
+equal([b.textContent, _armedTap], ['↓', null]);
+now += 800;
+confirmTap(b, 'Save?', action);
+equal([runs, b.textContent], [0, 'Save?']);   // a fresh question, not a yes
+""")
+
+    def test_another_button_takes_the_question_over(self):
+        self.run_js("""
+const a = button('↓', 'Download a'), b = button('↓', 'Download b');
+confirmTap(a, 'Save?', action);
+now += 800;
+confirmTap(b, 'Save?', action);
+equal([runs, a.textContent, b.textContent], [0, '↓', 'Save?']);
+""")

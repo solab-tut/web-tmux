@@ -1291,6 +1291,19 @@ html.virtual-keyboard-visible #bottombar {
 }
 .file-dl:hover,
 .file-dl:focus-visible { background: var(--bg-hover); color: var(--text-bright); outline: none; }
+/* Asking "Save?" after a first tap (confirmTap). */
+.file-dl.armed {
+  flex-basis: auto;
+  padding: 0 14px;
+  background: var(--accent-a4);
+  color: var(--text-bright);
+  font-size: 13px;
+}
+.file-tool.armed {
+  border-color: var(--accent);
+  background: var(--accent-a4);
+  color: var(--text-bright);
+}
 
 #file-body.drop-target {
   border-color: var(--accent);
