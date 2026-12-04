@@ -113,7 +113,7 @@ class MessageValidationTest(unittest.TestCase):
         self.targets = patch.multiple(
             server,
             _allowed_sessions={'local': {'safe'}},
-            _allowed_windows={1},
+            _allowed_windows={'@1'},
             _allowed_panes={'%1'},
         )
         self.targets.start()

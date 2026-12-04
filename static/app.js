@@ -284,7 +284,7 @@ let _heldClientPrefix = false;
 let _heldClientPrefixPaneId = null;
 let _heldClientPrefixTimer = null;
 let _editingSessionName = '';
-let _editingWindowIndex = null;
+let _editingWindowId = null;
 let _confirmDeleteSession = '';
 let _confirmDeleteWindow = null;
 let _layouts = [];                // saved layout slots, newest first
@@ -1279,7 +1279,8 @@ function onInit(msg) {
   document.getElementById('session-name').textContent = msg.session;
   _sessionNote = '';
   dropHostAuthPrompts();   // a reconnect means the server gave up on them
-  _editingWindowIndex = null;   // its window belonged to the old session
+  _editingWindowId = null;
+  _confirmDeleteWindow = null;
   updateSessions(msg);
   // Another host's files, or a reply the old socket took with it.
   if (_files.open) {
@@ -1892,8 +1893,10 @@ let _windowListLatest = [];
 
 function renderWindowList(windows) {
   _windowListLatest = windows;
+  if (!windows?.some(w => w.id === _editingWindowId)) _editingWindowId = null;
+  if (!windows?.some(w => w.id === _confirmDeleteWindow)) _confirmDeleteWindow = null;
   const list = document.getElementById('window-list');
-  if (keepInlineEditor(list, `window:${_editingWindowIndex}`)) return;
+  if (keepInlineEditor(list, `window:${_editingWindowId}`)) return;
   list.innerHTML = '';
   [...(windows || [])]
     .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ja'))
@@ -1901,26 +1904,27 @@ function renderWindowList(windows) {
     const div = document.createElement('div');
     div.className = 'window-item' + (w.active ? ' active' : '');
     div.dataset.windowIndex = String(w.index);
-    if (_editingWindowIndex === w.index) {
+    const target = { window: w.id, host: currentHost, gen: currentGen };
+    if (_editingWindowId === w.id) {
       div.classList.add('editing');
       div.appendChild(buildInlineEditor({
-        key: `window:${w.index}`,
+        key: `window:${w.id}`,
         kind: 'window',
         value: w.name,
         label: `window ${w.index}`,
-        onSave: (name) => renameWindow(w.index, name),
+        onSave: (name) => renameWindow(target, name),
         onCancel: () => {
-          _editingWindowIndex = null;
+          _editingWindowId = null;
           renderWindowList(_windowListLatest);
         },
       }));
-    } else if (_confirmDeleteWindow === w.index) {
+    } else if (_confirmDeleteWindow === w.id) {
       div.classList.add('confirming');
       div.appendChild(buildInlineConfirm({
         label: `Close window ${w.index}?`,
         onConfirm: () => {
           _confirmDeleteWindow = null;
-          killWindow(w.index);
+          wsSend('kill_window', target);
         },
         onCancel: () => {
           _confirmDeleteWindow = null;
@@ -1934,18 +1938,18 @@ function renderWindowList(windows) {
         `<span class="window-name">${escHtml(w.name)}</span>`;
       if (windows.length > 1) {
         div.appendChild(buildDeleteButton(`Close window ${w.index}`, () => {
-          _editingWindowIndex = null;
-          _confirmDeleteWindow = w.index;
+          _editingWindowId = null;
+          _confirmDeleteWindow = w.id;
           renderWindowList(_windowListLatest);
         }));
       }
       div.appendChild(buildRenameButton(`Rename window ${w.index}`, () => {
         _confirmDeleteWindow = null;
-        _editingWindowIndex = w.index;
+        _editingWindowId = w.id;
         renderWindowList(_windowListLatest);
       }));
       div.addEventListener('click', () => {
-        switchWindow(w.index);
+        wsSendType('select_window', target);
         if (isMobileWidth()) setSidebarOpen(false);
         focusActivePane();
       });
@@ -2179,6 +2183,7 @@ const HOST_ERRORS = {
   switch_failed:    'could not be attached',
   fell_back:        'was lost — back on this machine',
   busy:             'is busy; try again in a moment',
+  rename_failed:    'could not rename the session',
   error:            'answered with an error',
   disconnected:     'is disconnected',
 };
@@ -2436,19 +2441,11 @@ function buildFilesButton(paneId) {
   return button;
 }
 
-function switchWindow(idx) {
-  markClientActive();
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'select_window', window: idx, host: currentHost }));
-  }
-}
-
-function renameWindow(idx, name) {
+function renameWindow(target, name) {
   const nextName = (name || '').trim();
   if (!nextName || !ws || ws.readyState !== WebSocket.OPEN) return;
-  _editingWindowIndex = null;
-  markClientActive();
-  ws.send(JSON.stringify({ type: 'rename_window', window: idx, name: nextName, host: currentHost }));
+  _editingWindowId = null;
+  wsSendType('rename_window', { ...target, name: nextName });
 }
 
 function selectSession(host, name) {
@@ -2583,10 +2580,6 @@ function buildDeleteButton(label, onClick) {
 
 function killSession(host, name) {
   ws.send(JSON.stringify({ type: 'kill_session', session: name, host }));
-}
-
-function killWindow(idx) {
-  ws.send(JSON.stringify({ type: 'kill_window', window: idx, host: currentHost }));
 }
 
 function buildInlineConfirm({ label, confirmText = 'delete', onConfirm, onCancel }) {
@@ -2959,7 +2952,7 @@ function activateSidebarItem(item) {
   if (item.classList.contains('session-item')) {
     selectSession(item.dataset.sessionHost || currentHost, item.dataset.sessionName || '');
   } else if (item.classList.contains('window-item')) {
-    switchWindow(Number(item.dataset.windowIndex));
+    item.click();
   } else if (item.classList.contains('pane-item')) {
     const paneId = item.dataset.paneId || '';
     const isCurrentPane = paneId === activePaneId;

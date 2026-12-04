@@ -33,7 +33,7 @@ const equal = (a, b) => assert(JSON.stringify(a) === JSON.stringify(b));
 const loadFilesShowHidden = () => false;
 const IMAGE_FILE_RE = /\\.(png|svg)$/i;
 let currentHost = 'local', currentGen = 5, activePaneId = '%3';
-let currentSession, _sessionNote, _editingWindowIndex;
+let currentSession, _sessionNote, _editingWindowId, _confirmDeleteWindow;
 const sent = [];
 const wsSendType = (type, extra) => { sent.push({type, ...extra}); return true; };
 const wsSend = () => true;
@@ -126,6 +126,48 @@ equal(documentPath('/other/link/../plot%20one.png?raw=1', '/work/README.md'),
       '/other/link/../plot one.png');
 equal(documentPath('#heading', '/work/README.md'), '');
 """)
+
+
+@unittest.skipUnless(JS, 'requires Node.js or GJS')
+class WindowListTest(unittest.TestCase):
+    def test_same_index_in_new_session_does_not_inherit_confirmation(self):
+        code = """
+let _windowListLatest, _editingWindowId = null, _confirmDeleteWindow = null;
+let currentHost = 'local', currentGen = 0;
+const sent = [];
+const wsSend = (type, target) => sent.push({type, ...target});
+const node = () => ({
+  dataset: {}, classList: {add() {}}, children: [],
+  appendChild(child) { this.children.push(child); },
+  addEventListener() {},
+});
+const list = node();
+Object.defineProperty(list, 'innerHTML', {set() { this.children = []; }});
+const document = {getElementById: () => list, createElement: node};
+const keepInlineEditor = () => false;
+const applyAgentStatus = () => {}, focusInlineEditor = () => {};
+const escHtml = (text) => text;
+const buildDeleteButton = (label, click) => ({click});
+const buildRenameButton = () => ({});
+const buildInlineConfirm = (opts) => opts;
+""" + function('renderWindowList') + """
+const first = [{id: '@1', index: 0, name: 'first'}, {id: '@2', index: 1, name: 'second'}];
+renderWindowList(first);
+list.children[0].children[0].click();
+const oldConfirm = list.children[0].children[0].onConfirm;
+
+renderWindowList([{id: '@3', index: 0, name: 'other'}, {id: '@4', index: 1, name: 'spare'}]);
+if (_confirmDeleteWindow !== null || list.children[0].children[0].onConfirm) {
+  throw new Error('The old confirmation moved to the new window.');
+}
+oldConfirm();
+if (sent[0]?.window !== '@1' || sent[0]?.host !== 'local' || sent[0]?.gen !== 0) {
+  throw new Error('The confirmation lost its original target.');
+}
+"""
+        flag = '-c' if Path(JS).name == 'gjs' else '-e'
+        result = subprocess.run([JS, flag, code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 @unittest.skipUnless(JS, 'requires Node.js or GJS')
