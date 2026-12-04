@@ -1886,6 +1886,7 @@ _TRANSFER_ERRORS = {
     16: 'incomplete',     # the upload ended short: cancelled, or the browser went away
     17: 'write_failed',   # the disk is full, say
     18: 'name_taken',     # name (1) … name (999) all exist
+    19: 'no_hard_links',  # the folder's file system has none, or no ln -T and no Perl
 }
 
 # The file's size on one line, then the file itself: no more than that size,
@@ -1900,23 +1901,35 @@ _DOWNLOAD_FILE = (
     'exec head -c "$s" < "$p"'
 )
 
-# Read the header, send R, then stage the file. After all bytes are verified,
-# send W and wait for C before publishing. EOF before C discards the upload.
-# Publish with a hard link whose destination is exactly the candidate name.
-# GNU ln -T does this directly. On systems without it, use Perl's link syscall.
+# Five lines — folder, name, the name's stem and extension, size — then the
+# file's bytes, into a hidden folder of its own beside where it will go. "R"
+# says the bytes can come. Once all of them are there and counted, "W" asks
+# the server whether to keep them, and only a "C" back publishes the file: an
+# end of input before that (a cancel, ssh going away) deletes it instead.
+#
+# Publishing is a hard link to exactly the name tried, which never replaces
+# anything, not even a file or folder that appears meanwhile: "stem (1).ext",
+# "stem (2).ext" … then. ln -T (GNU, uutils, BusyBox) makes one; elsewhere
+# Perl's link() does. Which one works is tried on a scratch link before "R",
+# so a host with neither, or a file system with no hard links (FAT, say),
+# says so at once (exit 19) rather than after the whole upload.
+_PERL_LINK = """perl -e 'exit(link($ARGV[0], $ARGV[1]) ? 0 : 1)' --"""
 _UPLOAD_FILE = (
     'IFS= read -r d; IFS= read -r n; IFS= read -r b; IFS= read -r x; IFS= read -r s; '
     '[ -e "$d" ] || exit 10; [ -d "$d" ] || exit 11; '
     '{ [ -w "$d" ] && [ -x "$d" ]; } || exit 12; '
     'cd -P "$d" || exit 12; '
-    'if ln -T --help >/dev/null 2>&1; then '
-    'publish() { ln -T -- "$1" "$2"; }; '
-    'else command -v perl >/dev/null 2>&1 || exit 17; '
-    """publish() { perl -e 'exit(link($ARGV[0], $ARGV[1]) ? 0 : 1)' -- "$1" "$2"; }; """
-    'fi; '
     'stage=$(mktemp -d ./.web-tmux-upload.XXXXXX 2>/dev/null) || exit 17; '
     't="$stage/data"; '
-    "trap 'rm -f -- \"$t\"; rmdir -- \"$stage\"' EXIT; trap 'exit 16' HUP INT TERM PIPE; "
+    "trap 'rm -f -- \"$t\" \"$stage/probe\"; rmdir -- \"$stage\"' EXIT; "
+    "trap 'exit 16' HUP INT TERM PIPE; "
+    ': > "$t" || exit 17; '
+    'if ln -T -- "$t" "$stage/probe" 2>/dev/null; then '
+    'publish() { ln -T -- "$1" "$2"; }; '
+    f'elif {_PERL_LINK} "$t" "$stage/probe" 2>/dev/null; then '
+    f'publish() {{ {_PERL_LINK} "$1" "$2"; }}; '
+    'else exit 19; fi; '
+    'rm -f -- "$stage/probe"; '
     'printf "R\\n"; '
     'head -c "$s" > "$t" || exit 17; '
     '[ "$(($(wc -c < "$t")))" -eq "$s" ] || exit 16; '

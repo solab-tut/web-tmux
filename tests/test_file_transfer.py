@@ -72,15 +72,44 @@ class _Base(unittest.TestCase):
         return [n for n in os.listdir(self.dir) if n.startswith('.web-tmux-upload.')]
 
 
+_SCRIPT_TOOLS = ('sh', 'mktemp', 'head', 'wc', 'chmod', 'rm', 'rmdir')
+
+
+def tool_path(test, ln=None, perl=None):
+    """A PATH holding only what _UPLOAD_FILE runs, with `ln` and `perl` as
+    given: a shell script body, or None for the real one (if any)."""
+    bin_dir = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, bin_dir, True)
+    for tool, body in [(t, None) for t in _SCRIPT_TOOLS] + [('ln', ln), ('perl', perl)]:
+        real = shutil.which(tool)
+        if body is not None:
+            with open(os.path.join(bin_dir, tool), 'w') as fh:
+                fh.write(f'#!/bin/sh\n{body.replace("REAL", real or "false")}\n')
+            os.chmod(os.path.join(bin_dir, tool), 0o755)
+        elif real:
+            os.symlink(real, os.path.join(bin_dir, tool))
+    return bin_dir
+
+
+# Like BusyBox's: ln -T works, but "ln -T --help" fails.
+LN_BUSYBOX = 'for a; do [ "$a" = --help ] && exit 1; done; exec REAL "$@"'
+# Like BSD's: no -T at all.
+LN_NO_T = 'for a; do [ "$a" = -T ] && exit 1; done; exec REAL "$@"'
+FAILS = 'exit 1'   # a link(2) the file system refuses, say
+MISSING = 'exit 127'
+
+
 class UploadScriptTest(_Base):
     """_UPLOAD_FILE on its own, fed the way the server feeds it."""
 
-    def upload(self, name, data, size=None, folder=None):
+    def upload(self, name, data, size=None, folder=None, path=None):
         stem, ext = server._name_parts(name)
         size = len(data) if size is None else size
         head = '\n'.join((folder or self.dir, name, stem, ext, str(size))) + '\n'
-        with subprocess.Popen(['sh', '-c', server._UPLOAD_FILE], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        env = None if path is None else {**os.environ, 'PATH': path}
+        with subprocess.Popen(['/bin/sh', '-c', server._UPLOAD_FILE], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=env) as proc:
             proc.stdin.write(head.encode() + data)
             proc.stdin.flush()
             ready = b''
@@ -122,6 +151,49 @@ class UploadScriptTest(_Base):
         name = "-n $(id) `x` 'q' 名前.tar.gz"
         self.assertEqual(self.upload(name, b'z'), (0, f'R\n{name}\n'))
         self.assertTrue(os.path.isfile(self.path(name)))
+
+    def test_ln_t_that_fails_help_still_publishes(self):
+        path = tool_path(self, ln=LN_BUSYBOX, perl=MISSING)
+        self.write('a.txt', b'original')
+        os.mkdir(self.path('a (1).txt'))
+        self.assertEqual(self.upload('a.txt', b'new', path=path), (0, 'R\na (2).txt\n'))
+        with open(self.path('a.txt'), 'rb') as fh:
+            self.assertEqual(fh.read(), b'original')
+        self.assertEqual(os.listdir(self.path('a (1).txt')), [])
+        self.assertEqual(self.leftovers(), [])
+
+    @unittest.skipUnless(shutil.which('perl'), 'no perl here')
+    def test_perl_publishes_when_ln_has_no_t(self):
+        path = tool_path(self, ln=LN_NO_T)
+        self.write('a.txt', b'original')
+        os.mkdir(self.path('a (1).txt'))
+        os.symlink('nowhere', self.path('a (2).txt'))
+        self.assertEqual(self.upload('a.txt', b'new', path=path), (0, 'R\na (3).txt\n'))
+        with open(self.path('a (3).txt'), 'rb') as fh:
+            self.assertEqual(fh.read(), b'new')
+        self.assertEqual(os.listdir(self.path('a (1).txt')), [])
+        self.assertEqual(self.leftovers(), [])
+
+    def test_no_way_to_link_is_refused_before_any_byte(self):
+        cases = {
+            'no hard links': tool_path(self, ln=FAILS, perl=FAILS),
+            'no ln -T, no perl': tool_path(self, ln=LN_NO_T, perl=MISSING),
+        }
+        for label, path in cases.items():
+            with self.subTest(label):
+                # No "R": the browser is never asked for the bytes.
+                self.assertEqual(self.upload('a.txt', b'x', path=path), (19, ''))
+                self.assertEqual(os.listdir(self.dir), [])
+
+    @unittest.skipUnless(shutil.which('busybox'), 'no busybox here')
+    def test_busybox_alone(self):
+        bin_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, bin_dir, True)
+        for tool in (*_SCRIPT_TOOLS, 'ln'):
+            os.symlink(shutil.which('busybox'), os.path.join(bin_dir, tool))
+        self.write('a.txt', b'original')
+        self.assertEqual(self.upload('a.txt', b'new', path=bin_dir), (0, 'R\na (1).txt\n'))
+        self.assertEqual(self.leftovers(), [])
 
     def test_a_short_upload_leaves_nothing_behind(self):
         self.assertEqual(self.upload('short.bin', b'abc', size=10), (16, 'R\n'))
@@ -321,6 +393,21 @@ class UploadTest(_Base):
         client = asyncio.run(scenario())
         self.assertEqual(client.sent[-1]['type'], 'upload_done')
         self.assertTrue(os.path.isfile(self.path('up.bin')))
+
+    def test_a_folder_with_no_hard_links_fails_before_the_browser_sends(self):
+        path = tool_path(self, ln=FAILS, perl=FAILS)
+
+        async def scenario():
+            client = _Client()
+            with patch.dict(os.environ, {'PATH': path}):
+                await self.start(client, size=100)
+            return client
+
+        client = asyncio.run(scenario())
+        self.assertEqual(client.of_type('upload_ready'), [])
+        self.assertEqual(client.sent[-1], {'type': 'transfer_error', 'id': 7,
+                                           'code': 'no_hard_links'})
+        self.assertEqual(os.listdir(self.dir), [])
 
     def test_the_browser_going_away_stops_it(self):
         async def scenario():
