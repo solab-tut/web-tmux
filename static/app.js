@@ -4122,6 +4122,7 @@ const TRANSFER_ERRORS = {
   incomplete:   'The upload ended before all of it arrived.',
   write_failed: 'The host could not write the file (is the disk full?).',
   name_taken:   'Too many files with this name already.',
+  no_hard_links: 'Uploads can’t be saved in this folder: its file system has no hard links (or the host has no ln -T and no Perl).',
   changed:      'The file changed while it was being read.',
   stalled:      'The transfer stopped making progress.',
   cancelled:    'Cancelled.',
