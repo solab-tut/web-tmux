@@ -3777,7 +3777,7 @@ function renderFileList(body) {
     dl.textContent = '↓';
     dl.title = 'Download';
     dl.setAttribute('aria-label', `Download ${e.name}`);
-    dl.addEventListener('click', () => startDownload(path));
+    dl.addEventListener('click', () => confirmTap(dl, 'Save?', () => startDownload(path)));
     row.append(entry, dl);
     list.appendChild(row);
   });
@@ -4022,6 +4022,7 @@ function renderFileContent(body) {
 
 function renderFileView() {
   if (!_files.open) return;
+  disarmTap();   // a question on a button the view is about to change
   const file = _files.file;
   const viewingFile = !!file;
   const isMarkdown = viewingFile && !file.image && MARKDOWN_FILE_RE.test(file.path);
@@ -4131,6 +4132,48 @@ const _transfers = {
   upload: null,    // the one the server is running, per direction
   download: null,
 };
+
+// A download asks first: the first tap turns the button into a question, a
+// second one (not too soon, so a double tap or a bounce doesn't count) says
+// yes, and it goes back by itself after a few seconds. On a phone a ↓ is
+// easily hit while scrolling the list, and a big file costs time and memory.
+const CONFIRM_TAP_MS = 3000;
+const CONFIRM_TAP_MIN_GAP_MS = 350;
+let _armedTap = null;   // { button, label, aria, title, at, timer }
+
+function confirmTap(button, question, action) {
+  const armed = _armedTap;
+  if (armed && armed.button === button) {
+    if (Date.now() - armed.at < CONFIRM_TAP_MIN_GAP_MS) return;
+    disarmTap();
+    action();
+    return;
+  }
+  disarmTap();
+  _armedTap = {
+    button,
+    label: button.textContent,
+    aria: button.getAttribute('aria-label'),
+    title: button.title,
+    at: Date.now(),
+    timer: setTimeout(disarmTap, CONFIRM_TAP_MS),
+  };
+  button.textContent = question;
+  button.title = 'Tap again to download';
+  if (_armedTap.aria) button.setAttribute('aria-label', `Confirm: ${_armedTap.aria}`);
+  button.classList.add('armed');
+}
+
+function disarmTap() {
+  const armed = _armedTap;
+  if (!armed) return;
+  _armedTap = null;
+  clearTimeout(armed.timer);
+  armed.button.textContent = armed.label;
+  armed.button.title = armed.title;
+  if (armed.aria) armed.button.setAttribute('aria-label', armed.aria);
+  armed.button.classList.remove('armed');
+}
 
 function transferErrorText(code, size) {
   if (code === 'too_large' && Number.isInteger(size)) {
@@ -4450,9 +4493,14 @@ document.getElementById('file-upload-input').addEventListener('change', (ev) => 
   queueUploads(ev.target.files);
   ev.target.value = '';   // choosing the same file again is a change too
 });
-document.getElementById('file-download').addEventListener('click', () => {
-  if (_files.file) startDownload(_files.file.path);
+document.getElementById('file-download').addEventListener('click', (ev) => {
+  const path = _files.file && _files.file.path;
+  if (path) confirmTap(ev.currentTarget, '↓ Save?', () => startDownload(path));
 });
+// A tap anywhere else, or the view changing under it, takes the question back.
+document.addEventListener('click', (ev) => {
+  if (_armedTap && !_armedTap.button.contains(ev.target)) disarmTap();
+}, true);
 (function setupFileDrop() {
   const body = document.getElementById('file-body');
   const accepts = (ev) => _files.open && !_files.file && !!_files.dir
