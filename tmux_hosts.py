@@ -387,6 +387,33 @@ async def _read_capped(stream, limit: int, *, drain: bool = False) -> bytes | No
         buf += chunk
 
 
+async def open_shell(host: TmuxHost, script: str) -> asyncio.subprocess.Process | None:
+    """`script` on `host` with its stdin and stdout left open to the caller,
+    for a file transfer too large for run_shell to hold. None if it could not
+    start. Like run_argv, it gets its own session: kill_process stops all of it.
+    ssh's own messages are dropped; the script's exit status says what failed."""
+    try:
+        return await asyncio.create_subprocess_exec(
+            *host.shell_argv(script),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=process_env(host),
+            start_new_session=True,
+        )
+    except OSError as exc:
+        log.warning('could not run a shell on host %s: %s', host.name, type(exc).__name__)
+        return None
+
+
+def kill_process(proc: asyncio.subprocess.Process, sig: int = signal.SIGKILL) -> None:
+    """Send `sig` to everything a process from open_shell started."""
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, sig)
+
+
 async def run(host: TmuxHost, *args: str, timeout: float | None = None,
               limit: int = CAPTURE_LIMIT) -> tuple[int, str, str]:
     """One tmux command on `host`."""

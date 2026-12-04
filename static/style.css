@@ -1268,6 +1268,97 @@ html.virtual-keyboard-visible #bottombar {
   white-space: nowrap;
 }
 
+/* A file's row: the entry opens it, the button beside it downloads it. */
+.file-row {
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid var(--border-sub);
+}
+.file-row .file-entry {
+  flex: 1 1 auto;
+  min-width: 0;
+  border-bottom: 0;
+}
+.file-dl {
+  flex: 0 0 44px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 16px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.file-dl:hover,
+.file-dl:focus-visible { background: var(--bg-hover); color: var(--text-bright); outline: none; }
+
+#file-body.drop-target {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 2px var(--accent-a4);
+}
+
+#file-transfers {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 30vh;
+  overflow-y: auto;
+}
+#file-transfers[hidden] { display: none; }
+
+.transfer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 8px;
+  row-gap: 4px;
+  align-items: center;
+  padding: 6px 4px 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-sink);
+  font-size: 12px;
+}
+.transfer-name {
+  grid-column: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-bright);
+}
+.transfer-bar {
+  grid-column: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border-mid);
+  overflow: hidden;
+}
+.transfer-bar > div {
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+}
+.transfer-status {
+  grid-column: 1;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.transfer.failed .transfer-status { color: var(--btn-del-text); }
+.transfer-x {
+  grid-column: 2;
+  grid-row: 1 / span 3;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 16px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.transfer-x:hover { background: var(--bg-hover); color: var(--text-bright); }
+
 .file-empty {
   padding: 16px 12px;
   color: var(--text-muted);
