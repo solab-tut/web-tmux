@@ -57,7 +57,7 @@ git clone https://github.com/solab-tut/web-tmux.git && cd web-tmux && ./setup.sh
 | Ubuntu 24.04 以降 | `sudo apt install tmux git python3 python3-venv` と [Linux 版 Tailscale](https://tailscale.com/download/linux) |
 | Ubuntu 22.04 / 20.04 | `sudo apt install git tmux`、[Linux 版 Tailscale](https://tailscale.com/download/linux)、および [uv](https://docs.astral.sh/uv/getting-started/installation/) または venv が使える Python 3.11 以上 |
 
-**更新：** 同じ `curl … | bash` をもう一度実行し（自分で clone した場合は `git pull && ./setup.sh`）、`./server.sh restart` で再起動します。`.web-tmux.env` はそのまま残ります。
+**更新：** 同じ `curl … | bash` をもう一度実行し（自分で clone した場合は `git pull && ./setup.sh`）、`./server.sh restart` で再起動します。`.web-tmux.env` はそのまま残ります。`setup.sh` を実行し忘れると、`./server.sh` が起動時に `.venv` と `requirements.txt` のずれを警告します。
 
 既存の `.venv` が Python 3.10 の場合は、セットアップ時に対応する Python で作り直します。uv があれば、必要に応じて Python を取得します。uv を使わない場合は、更新前に venv が使える Python 3.11 以上を導入してください。
 

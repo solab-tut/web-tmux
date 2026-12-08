@@ -202,3 +202,37 @@ class ServerLauncherTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('tailscale serve --bg --https=8766 http://127.0.0.1:8766', result.stderr)
         self.assertIn('tailscale serve --https=8765 off', result.stderr)
+
+    def installed_distribution(self):
+        """A distribution the checkout's Python really has, as (name, version)."""
+        result = subprocess.run(
+            [str(self.directory / '.venv/bin/python'), '-c',
+             'from importlib import metadata\n'
+             'for d in metadata.distributions():\n'
+             '    if d.metadata["Name"]: print(d.metadata["Name"], d.version); break'],
+            text=True, capture_output=True, timeout=20)
+        if not result.stdout.split():
+            self.skipTest('the test interpreter has no installed distribution')
+        name, version = result.stdout.split()
+        return name, version
+
+    def test_venv_matching_requirements_brings_no_warning(self):
+        name, version = self.installed_distribution()
+        (self.directory / 'requirements.txt').write_text(f'# pinned\n{name}=={version}\n')
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('requirements.txt', result.stderr)
+
+    def test_venv_behind_requirements_is_warned_about_but_still_starts(self):
+        name, version = self.installed_distribution()
+        (self.directory / 'requirements.txt').write_text(
+            f'{name}==999.0\nweb-tmux-no-such-package==1.0\n')
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('server started', result.stdout)
+        for text in [f'{name} {version} installed, 999.0 required',
+                     'web-tmux-no-such-package is not installed, 1.0 required',
+                     './setup.sh']:
+            self.assertIn(text, result.stderr)
+            self.assertIn(text, (self.directory / 'server.log').read_text())
+        self.assertNotIn('Traceback', result.stderr)

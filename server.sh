@@ -133,6 +133,36 @@ check_tailscale_serve() {
   "$PYTHON" tailscale_setup.py check-serve "$WEB_TMUX_ALLOWED_ORIGINS" || true
 }
 
+check_dependencies() {
+  # Warn, never stop: a .venv that `git pull` left behind (setup.sh not rerun)
+  # still starts, but code written for newer pins can then fail every request.
+  [ -f requirements.txt ] || return 0
+  "$PYTHON" - requirements.txt <<'PY' || true
+import re
+import sys
+from importlib import metadata
+
+stale = []
+with open(sys.argv[1], encoding='utf-8') as stream:
+    for line in stream:
+        pin = re.match(r'\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([^\s;#]+)', line)
+        if not pin:
+            continue
+        name, wanted = pin.groups()
+        try:
+            installed = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            installed = None
+        if installed is None:
+            stale.append(f'{name} is not installed, {wanted} required')
+        elif installed != wanted:
+            stale.append(f'{name} {installed} installed, {wanted} required')
+if stale:
+    print('WARNING: .venv does not match requirements.txt: ' + '; '.join(stale) + '.')
+    print('         The server may fail on every request. Run ./setup.sh, then ./server.sh restart.')
+PY
+}
+
 port_is_free() {
   "$PYTHON" -c 'import socket,sys; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.close()' "$1"
 }
@@ -155,6 +185,9 @@ do_start() {
     echo "ERROR: web-tmux requires Python 3.11 or later; run ./setup.sh to update .venv." >&2
     exit 1
   fi
+  local dependency_warning
+  dependency_warning="$(check_dependencies)"
+  [ -z "$dependency_warning" ] || printf '%s\n' "$dependency_warning" >&2
   if [ -z "${WEB_TMUX_ALLOWED_ORIGINS:-}" ]; then
     echo "ERROR: no WEB_TMUX_ALLOWED_ORIGINS in $CONFIG_FILE; run ./setup.sh to write it from your Tailscale settings." >&2
     exit 1
@@ -166,6 +199,8 @@ do_start() {
   fi
   : > server.log
   chmod 600 server.log
+  # Also in the log, for whoever finds the server failing and looks there.
+  [ -z "$dependency_warning" ] || printf '%s\n' "$dependency_warning" >> server.log
   nohup env -u TMUX -u TMUX_PANE "$PYTHON" server.py >> server.log 2>&1 &
   echo $! > "$PID_FILE"
   chmod 600 "$PID_FILE"
