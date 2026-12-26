@@ -425,6 +425,7 @@ web-tmux/
     ├── index.html
     ├── style.css
     ├── app.js
+    ├── keylog.js         # input event viewer for keyboard trouble, only with ?keylog=1
     ├── sw.js             # serves the app shell to restored tabs, offline
     └── vendor/          # vendored xterm.js runtime assets and licenses
 ```

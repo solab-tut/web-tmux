@@ -47,5 +47,57 @@ print(JSON.stringify(textReplacementInput({json.dumps(replaced)}, {json.dumps(da
         self.assertEqual(self.replacement('𠮷', '吉'), '\x7f吉')
 
 
+@unittest.skipUnless(JS, 'requires Node.js or GJS')
+class KeyCode229Test(unittest.TestCase):
+    def sent(self, steps):
+        """Run `steps` against the guard and return what reaches the pane."""
+        code = function('textReplacementInput') + function('guardKeyCode229') + f"""
+const listeners = {{}};
+const textarea = {{ value: '' }};
+const sent = [];
+const key = guardKeyCode229({{
+  textarea,
+  element: {{ addEventListener: (type, fn) => {{ listeners[type] = fn; }} }},
+  scrollToBottom: () => {{}},
+}}, (data) => sent.push(data));
+const down = (keyCode) => key({{ type: 'keydown', keyCode }});
+const up = () => key({{ type: 'keyup' }});
+const input = (value, isComposing) => {{
+  textarea.value = value;
+  listeners.input({{ target: textarea, isComposing, stopImmediatePropagation: () => {{}} }});
+}};
+{steps}
+print(JSON.stringify(sent));
+"""
+        if Path(JS).name != 'gjs':
+            code = 'const print = console.log;\n' + code
+        flag = '-c' if Path(JS).name == 'gjs' else '-e'
+        result = subprocess.run([JS, flag, code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_text_inserted_after_the_keydown_is_sent(self):
+        self.assertEqual(self.sent("down(229); input('a'); up(); down(229); input('al'); up();"),
+                         ['a', 'l'])
+
+    def test_deletion_and_line_break(self):
+        self.assertEqual(self.sent("textarea.value = 'ab'; down(229); input('a'); up();"
+                                   "down(229); input('a\\n'); up();"),
+                         ['\x7f', '\r'])
+
+    def test_deletions_without_a_229_key_are_sent(self):
+        steps = """textarea.value = 'かんじ'; down(8);
+for (const value of ['かん', 'か']) {
+  listeners.beforeinput({ target: textarea, inputType: 'deleteContentBackward' });
+  input(value);
+}
+up();"""
+        self.assertEqual(self.sent(steps), ['\x7f', '\x7f'])
+
+    def test_compositions_and_other_keys_are_left_to_xterm(self):
+        self.assertEqual(self.sent("down(229); listeners.compositionstart(); input('あ');"
+                                   "up(); down(65); input('あa'); up(); input('あab');"), [])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -691,6 +691,45 @@ function guardTextReplacement(term, onData) {
   }, true);
 }
 
+// Some third-party iOS keyboards report every key as keyCode 229 and insert the
+// text afterwards. xterm looks for that text on a zero timer, which can fire
+// before it has arrived, so characters went missing. Send what the textarea's
+// input events change instead. They also delete several characters (kana being
+// turned into kanji) with a keydown for the first only, or none; send those
+// deletions too, which xterm ignores. Returns the key event handler: false keeps xterm
+// from also handling the key.
+function guardKeyCode229(term, onData) {
+  const textarea = term.textarea;
+  let before = null;   // the textarea's text while a 229 key is down
+  let undeleted = null;   // and before a deletion with no such key
+  if (textarea && term.element) {
+    // A composition is xterm's to send.
+    term.element.addEventListener('compositionstart', () => { before = null; }, true);
+    // A Backspace that xterm handles is cancelled, so it never gets here.
+    term.element.addEventListener('beforeinput', (ev) => {
+      undeleted = ev.target === textarea && ev.inputType === 'deleteContentBackward'
+        && !ev.isComposing ? textarea.value : null;
+    }, true);
+    term.element.addEventListener('input', (ev) => {
+      const old = before !== null ? before : undeleted;
+      undeleted = null;
+      if (old === null || ev.target !== textarea || ev.isComposing) return;
+      ev.stopImmediatePropagation();
+      const data = textReplacementInput(old, textarea.value).replace(/\n/g, '\r');
+      if (before !== null) before = textarea.value;
+      if (!data) return;
+      term.scrollToBottom();
+      onData(data);
+    }, true);
+  }
+  return (ev) => {
+    if (ev.type === 'keyup') before = null;
+    if (ev.type !== 'keydown') return true;
+    before = textarea && ev.keyCode === 229 && !ev.isComposing ? textarea.value : null;
+    return before === null;
+  };
+}
+
 function scheduleSnapshotRefresh(paneIds) {
   const ids = paneIds && paneIds.length ? paneIds : Object.keys(panes);
   ids.forEach((paneId) => {
@@ -1730,13 +1769,15 @@ function ensurePane(paneId, cols, rows) {
     term.textarea.style.fontSize = '16px';
   }
 
+  // Set below, once onData exists.
+  let handleKeyCode229 = () => true;
   term.attachCustomKeyEventHandler((ev) => {
     if (shouldPreventBrowserCtrlShortcut(ev, term.textarea)) {
       // xterm still handles the key and emits onData, we only suppress browser defaults.
       ev.preventDefault();
       markClientActive();
     }
-    return true;
+    return handleKeyCode229(ev);
   });
 
   // Send keyboard input to the active pane only.
@@ -1759,6 +1800,8 @@ function ensurePane(paneId, cols, rows) {
     handleTerminalInput(sendData, activePaneId || paneId);
   };
   term.onData(onData);
+  // Before guardTextReplacement: its listeners must not see a 229 key's input.
+  handleKeyCode229 = guardKeyCode229(term, onData);
   guardTextReplacement(term, onData);
 
   // Click to focus this pane

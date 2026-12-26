@@ -10,7 +10,7 @@
 // Everything here is the app shell. Terminal contents never travel over HTTP —
 // they only ever go through the WebSocket — so nothing cached here is private.
 
-const CACHE = 'web-tmux-shell-v13';
+const CACHE = 'web-tmux-shell-v14';
 const DOCUMENT = '/';
 const AUTH_PATH = '/auth/session';
 const IMMUTABLE_PREFIX = '/vendor/';
@@ -20,6 +20,7 @@ const SHELL = [
   '/style.css',
   '/app.js',
   '/history.js',
+  '/keylog.js',
   '/vendor/xterm/5.3.0/css/xterm.css',
   '/vendor/xterm/5.3.0/lib/xterm.js',
   '/vendor/xterm-addon-fit/0.8.0/lib/xterm-addon-fit.js',
